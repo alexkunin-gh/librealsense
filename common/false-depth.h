@@ -18,8 +18,8 @@
 // What is measured, over a window of frames of a still scene:
 //   speck   a valid pixel in a small island of continuous depth (fewer than min_blob pixels), the
 //           kind of false depth that sits off every surface
-//   good    a pixel valid in most frames of the window (good_valid_ratio) and a speck in fewer
-//           than half of them
+//   good    a pixel valid in most frames of the window (good_valid_ratio) and a speck in none of
+//           them: one frame cut off from its surface is enough to make it false
 //   false   a pixel that is valid at least once but is not good: specks and flicker
 // Both are fractions of the frame; a hole is neither. Removing false depth never counts as losing
 // fill, so the budget protects only good depth.
@@ -148,7 +148,7 @@ public:
         {
             if( _valid[i] == 0 )
                 continue;
-            if( _valid[i] >= steady && 2 * _specks[i] < _valid[i] )
+            if( _valid[i] >= steady && _specks[i] == 0 )
                 ++good;
             else
                 ++bad;

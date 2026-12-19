@@ -147,6 +147,23 @@ TEST_CASE( "flicker and specks are false depth, holes are neither", "[false-dept
     CHECK( s.good == Approx( ( ( H - 10 ) * W - 4 ) / px ) );
 }
 
+TEST_CASE( "a pixel that is a speck in a single frame is false depth", "[false-depth]" )
+{
+    // A steady wall, except that in one frame of 15 a 2x2 patch jumps off it
+    window win( W, H );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall();
+        if( i == 3 )
+            put( img, 20, 20, 2, 2, 700 );
+        win.add( img.data() );
+    }
+    auto s = win.result();
+    float const px = float( W * H );
+    CHECK( s.false_depth == Approx( 4 / px ) );
+    CHECK( s.good == Approx( ( W * H - 4 ) / px ) );
+}
+
 TEST_CASE( "a moved camera is detected", "[false-depth]" )
 {
     window win( W, H );
