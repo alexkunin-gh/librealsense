@@ -2495,12 +2495,12 @@ namespace rs2
         // ---- Remove false depth: tighten a few settings, measured on the live depth (false-depth.h)
         static const char * const auto_tooltip
             = "Removes false depth (specks and flicker) while keeping the fill: tries one step at a\n"
-              "time on K1, neighbor, second peak, RSM remove and left-right, measuring the whole\n"
-              "depth frame, and keeps a step only while the good fill stays within Max fill loss of\n"
-              "the loaded preset's. If more than K1 changed, it also tries K1 alone and keeps it when\n"
-              "it does as well. Stream depth, keep the camera and scene still, and turn\n"
+              "time on K1, neighbor, second peak, RSM remove and left-right, and a quarter of the way\n"
+              "toward High Accuracy, measuring the whole depth frame. Keeps the step that removes the\n"
+              "most false depth per fill lost, while the good fill stays within Max fill loss of the\n"
+              "loaded preset's. Stream depth, keep the camera and scene still, and turn\n"
               "post-processing off.\n"
-              "Takes about 30-60 seconds. The result is the slider's new 0; Undo puts the preset back.";
+              "Takes about 20-40 seconds. The result is the slider's new 0; Undo puts the preset back.";
         static const char * const fill_loss_tooltip
             = "Max fill loss: how much of the loaded preset's good depth Remove false depth may give\n"
               "up to remove false depth. Higher removes more false depth but leaves more holes.\n"
@@ -2650,9 +2650,12 @@ namespace rs2
                             {
                                 // Say what changed and what it did, then make it the slider's new 0
                                 auto const result = search.result();
-                                auto const describe = [&]( const noise_density::depth_settings & to_settings )
+                                auto const describe = [&]( const noise_density::depth_settings & to_settings, float share )
                                 {
                                     std::string out;
+                                    if( share > 0.f )
+                                        out = rsutils::string::from()
+                                           << int( std::lround( 100.f * share ) ) << "% toward High Accuracy";
                                     for( size_t i = 0; i < false_depth::TUNED_COUNT; ++i )
                                     {
                                         auto const from = false_depth::tuned_value( _auto_original, i );
@@ -2664,26 +2667,14 @@ namespace rs2
                                     }
                                     return out;
                                 };
-                                std::string const changes = describe( result );
+                                std::string const changes = describe( result, search.high_accuracy_share() );
                                 bool const changed = ! changes.empty();
-                                // K1 alone against the combined steps, when it was tried
-                                std::string k1_alone;
-                                if( search.k1_alone_chosen() )
-                                    k1_alone = rsutils::string::from()
-                                            << " K1 alone did as well as the combined steps ("
-                                            << describe( search.combined_result() ) << ", false depth "
-                                            << percent( search.combined_stats().false_depth ) << "), so only K1 changed.";
-                                else if( search.k1_alone_tried() )
-                                    k1_alone = rsutils::string::from()
-                                            << " K1 alone left more false depth ("
-                                            << percent( search.k1_alone_stats().false_depth ) << ").";
                                 std::string const status
                                     = changed ? std::string( rsutils::string::from()
                                                              << "False depth " << percent( search.baseline().false_depth )
                                                              << " -> " << percent( search.result_stats().false_depth )
                                                              << ", good fill " << percent( search.baseline().good ) << " -> "
-                                                             << percent( search.result_stats().good ) << " (" << changes << ")."
-                                                             << k1_alone )
+                                                             << percent( search.result_stats().good ) << " (" << changes << ")." )
                                               : std::string( rsutils::string::from()
                                                              << "No step removed false depth within the fill budget (false depth "
                                                              << percent( search.baseline().false_depth ) << "). Nothing changed." );

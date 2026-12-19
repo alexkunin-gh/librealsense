@@ -58,9 +58,17 @@ depth_settings d455_default()
     return s;
 }
 
-// Run a search against a scene given as a function of the settings
+// The five settings only, without the step toward High Accuracy
+params steps_only( params p = {} )
+{
+    p.high_accuracy_step = 0.f;
+    return p;
+}
+
+// Run a search against a scene given as a function of the settings; the step toward High Accuracy
+// is tested on its own, so by default it is off
 template< class Scene >
-search run( const depth_settings & start, Scene scene, params p = {} )
+search run( const depth_settings & start, Scene scene, params p = steps_only() )
 {
     search s( start, p );
     for( int guard = 0; ! s.done() && guard < 1000; ++guard )
@@ -235,11 +243,12 @@ TEST_CASE( "the search ends within its rounds", "[false-depth]" )
         r.good = 0.8f;
         return r;
     };
-    params p;
+    params p;  // with the step toward High Accuracy
     auto s = run( d455_default(), scene, p );
     CHECK( s.rounds() <= p.max_rounds );
-    // the preset twice, each round a step per setting and its confirmations, then K1 alone (twice a step)
-    CHECK( measurements <= 2 + p.max_rounds * 2 * int( TUNED_COUNT ) + 8 );
+    // the preset twice; each round a try per setting and toward High Accuracy, and at most as many
+    // confirmations
+    CHECK( measurements <= 2 + p.max_rounds * 2 * ( int( TUNED_COUNT ) + 1 ) );
 }
 
 TEST_CASE( "the fill budget is the user's: a larger one allows a step that costs more fill", "[false-depth]" )
@@ -255,82 +264,11 @@ TEST_CASE( "the fill budget is the user's: a larger one allows a step that costs
     auto strict = run( d455_default(), scene );  // the default: 3%
     CHECK( strict.result().controls.deepSeaNeighborThreshold == 7 );
 
-    params loose;
+    params loose = steps_only();
     loose.fill_budget = 0.05f;
     auto s = run( d455_default(), scene, loose );
     CHECK( s.result().controls.deepSeaNeighborThreshold == 7 + 148 );
     CHECK( s.result_stats().good >= 0.95f * 0.80f );
-}
-
-// ---- K1 alone, after the combined steps
-
-TEST_CASE( "K1 alone is not tried when the search changed only K1", "[false-depth]" )
-{
-    auto scene = []( const depth_settings & d ) {
-        stats r;
-        r.false_depth = 0.10f - 0.0002f * ( float( d.spc.sloK1Penalty ) - 60.f );
-        r.good = 0.80f;
-        return r;
-    };
-    auto s = run( d455_default(), scene );
-    CHECK( ! s.k1_alone_tried() );
-    CHECK( s.result().spc.sloK1Penalty == 400 );
-}
-
-TEST_CASE( "K1 alone is the result when it does as well as the combined steps", "[false-depth]" )
-{
-    // RSM remove helps a bit more per step, so the combined steps take it with K1; but K1 alone
-    // reaches the same false depth floor
-    auto scene = []( const depth_settings & d ) {
-        stats r;
-        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;   // 0..340
-        float const rsm = float( d.rsm.removeThresh ) - 63.f;  // 0..97
-        r.false_depth = std::max( 0.02f, 0.10f - 0.00025f * k1 - 0.001f * rsm );
-        r.good = 0.80f;
-        return r;
-    };
-    auto start = d455_default();
-    auto s = run( start, scene );
-    REQUIRE( s.k1_alone_tried() );
-    CHECK( s.combined_result().rsm.removeThresh > 63 );
-    CHECK( s.k1_alone_chosen() );
-    CHECK( s.result().rsm.removeThresh == 63 );
-    CHECK( s.result().controls.deepSeaNeighborThreshold == start.controls.deepSeaNeighborThreshold );
-    CHECK( s.result().spc.sloK1Penalty > 60 );
-    CHECK( s.result_stats().false_depth <= s.combined_stats().false_depth + params().min_gain );
-}
-
-TEST_CASE( "the combined steps stay the result when K1 alone leaves more false depth", "[false-depth]" )
-{
-    auto scene = []( const depth_settings & d ) {
-        stats r;
-        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;
-        float const rsm = float( d.rsm.removeThresh ) - 63.f;
-        r.false_depth = 0.10f - 0.00005f * k1 - 0.0005f * rsm;  // K1 alone: at most 0.083
-        r.good = 0.80f;
-        return r;
-    };
-    auto s = run( d455_default(), scene );
-    REQUIRE( s.k1_alone_tried() );
-    CHECK( ! s.k1_alone_chosen() );
-    CHECK( s.result().rsm.removeThresh > 63 );
-    CHECK( s.k1_alone_stats().false_depth > s.result_stats().false_depth );
-}
-
-TEST_CASE( "K1 alone keeps to the fill budget", "[false-depth]" )
-{
-    // K1 costs fill past its second step; RSM remove is free
-    auto scene = []( const depth_settings & d ) {
-        stats r;
-        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;
-        float const rsm = float( d.rsm.removeThresh ) - 63.f;
-        r.false_depth = std::max( 0.02f, 0.10f - 0.00025f * k1 - 0.001f * rsm );
-        r.good = k1 > 170.f ? 0.70f : 0.80f;
-        return r;
-    };
-    auto s = run( d455_default(), scene );
-    REQUIRE( s.k1_alone_tried() );
-    CHECK( s.k1_alone_stats().good >= 0.97f * 0.80f );
 }
 
 // ---- noise: every kept step is measured twice
@@ -338,7 +276,7 @@ TEST_CASE( "K1 alone keeps to the fill budget", "[false-depth]" )
 TEST_CASE( "the loaded preset is measured twice", "[false-depth]" )
 {
     auto start = d455_default();
-    search s( start );
+    search s( start, steps_only() );
     stats r;
     r.false_depth = 0.05f;
     r.good = 0.8f;
@@ -383,4 +321,130 @@ TEST_CASE( "when the best step does not hold up, the next best is tried", "[fals
     CHECK( s.result().rsm.removeThresh == 87 );
     CHECK( s.result().spc.sloK1Penalty == 60 );
     CHECK( s.result_stats().false_depth == Approx( 0.09f ) );
+}
+
+TEST_CASE( "a close runner-up is measured again too, and the better of the two is kept", "[false-depth]" )
+{
+    // K1 145 and RSM remove 87 look almost the same once; measured again, RSM remove is better
+    int k1_measurements = 0, rsm_measurements = 0;
+    auto scene = [&]( const depth_settings & d ) {
+        stats r;
+        r.good = 0.80f;
+        r.false_depth = 0.10f;
+        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
+            r.false_depth = ++k1_measurements == 1 ? 0.090f : 0.096f;
+        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 )
+            r.false_depth = ++rsm_measurements == 1 ? 0.091f : 0.089f;
+        return r;
+    };
+    params p = steps_only();
+    p.max_rounds = 1;
+    auto s = run( d455_default(), scene, p );
+    CHECK( k1_measurements >= 2 );
+    CHECK( rsm_measurements >= 2 );
+    CHECK( s.result().rsm.removeThresh == 87 );
+    CHECK( s.result().spc.sloK1Penalty == 60 );
+}
+
+TEST_CASE( "a runner-up that is far behind is not measured again", "[false-depth]" )
+{
+    int rsm_measurements = 0;
+    auto scene = [&]( const depth_settings & d ) {
+        stats r;
+        r.good = 0.80f;
+        r.false_depth = 0.10f;
+        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
+            r.false_depth = 0.080f;
+        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 && ++rsm_measurements )
+            r.false_depth = 0.097f;
+        return r;
+    };
+    params p = steps_only();
+    p.max_rounds = 1;
+    auto s = run( d455_default(), scene, p );
+    CHECK( rsm_measurements == 1 );
+    CHECK( s.result().spc.sloK1Penalty == 145 );
+}
+
+// ---- which step: false depth removed per fill lost
+
+TEST_CASE( "a step that removes less but costs far less fill is taken first", "[false-depth]" )
+{
+    // RSM remove removes more but costs 2% of the frame in fill; K1 removes less for nothing
+    auto scene = []( const depth_settings & d ) {
+        stats r;
+        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;
+        float const rsm = float( d.rsm.removeThresh ) - 63.f;
+        r.false_depth = 0.10f - 0.00005f * k1 - 0.0004f * rsm;
+        r.good = 0.80f - 0.0008f * rsm;
+        return r;
+    };
+    params p = steps_only();
+    p.max_rounds = 1;
+    auto s = run( d455_default(), scene, p );
+    CHECK( s.result().spc.sloK1Penalty == 145 );
+    CHECK( s.result().rsm.removeThresh == 63 );
+}
+
+// ---- a quarter of the way toward High Accuracy, as one more step
+
+namespace {
+// How far K1 is from the start toward High Accuracy's (155 from 60), as a share: the scene below
+// stands for everything High Accuracy changes by it
+float k1_share( const depth_settings & d )
+{
+    return ( float( d.spc.sloK1Penalty ) - 60.f ) / 95.f;
+}
+}  // namespace
+
+TEST_CASE( "moves toward High Accuracy are taken while they pay within the fill budget", "[false-depth]" )
+{
+    // Everything High Accuracy changes together removes false depth; three quarters cost too much fill
+    auto scene = []( const depth_settings & d ) {
+        stats r;
+        float const t = std::min( 1.f, std::max( 0.f, k1_share( d ) ) );
+        r.false_depth = 0.10f - 0.04f * t;
+        r.good = 0.80f - 0.06f * t * t;  // half way: 1.5% of the frame; three quarters: 3.4%
+        return r;
+    };
+    auto s = run( d455_default(), scene, params() );
+    CHECK( s.high_accuracy_share() == Approx( 0.5f ) );
+    CHECK( s.result_stats().false_depth < s.baseline().false_depth );
+    CHECK( s.result_stats().good >= 0.97f * 0.80f );
+    CHECK( s.result().spc.sloK1Penalty >= rs2::noise_density::blend( d455_default(), -0.5f ).spc.sloK1Penalty );
+}
+
+TEST_CASE( "no move toward High Accuracy when it does not pay", "[false-depth]" )
+{
+    // Only K1 helps; every High Accuracy move costs fill (score thresholds, texture)
+    auto scene = []( const depth_settings & d ) {
+        stats r;
+        r.false_depth = 0.10f - 0.0002f * ( float( d.spc.sloK1Penalty ) - 60.f );
+        r.good = d.controls.scoreThreshA != 1 ? 0.70f : 0.80f;
+        return r;
+    };
+    auto s = run( d455_default(), scene, params() );
+    CHECK( s.high_accuracy_share() == 0.f );
+    CHECK( s.result().controls.scoreThreshA == 1 );
+    CHECK( s.result().spc.sloK1Penalty == 400 );
+}
+
+TEST_CASE( "from High Accuracy itself, no move is tried", "[false-depth]" )
+{
+    int measurements = 0;
+    auto scene = [&]( const depth_settings & ) {
+        ++measurements;
+        stats r;
+        r.false_depth = 0.05f;
+        r.good = 0.8f;
+        return r;
+    };
+    auto start = rs2::noise_density::high_accuracy();
+    auto s = run( start, scene, params() );
+    CHECK( s.high_accuracy_share() == 0.f );
+    params none = steps_only();
+    int const with_step = measurements;
+    measurements = 0;
+    run( start, scene, none );
+    CHECK( with_step == measurements );
 }
