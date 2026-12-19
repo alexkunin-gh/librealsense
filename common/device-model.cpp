@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 
 #include <third-party/filesystem/glob.h>
 
@@ -1981,6 +1982,7 @@ namespace rs2
             if (serializable)
             {
                 serializable.load_json(str);
+                reset_noise_density();
                 for (auto&& sub : subdevices)
                 {
                     //If json was loaded correctly, we want the presets combo box to show the name of the configuration file
@@ -2157,6 +2159,20 @@ namespace rs2
                     {
                         _last_visual_preset = visual_preset;
                         get_curr_advanced_controls = true;
+                        // A new preset is the accuracy / density slider's new base. Custom is what
+                        // the slider itself switches the camera to, so it is not a new preset. The
+                        // value is the preset's number as text ("0" is Custom), not its name.
+                        auto const & preset_value = visual_preset_opt_model.value;
+                        bool const custom
+                            = preset_value
+                           && ( ( preset_value->type == RS2_OPTION_TYPE_FLOAT
+                                  && static_cast< int >( preset_value->as_float ) == RS2_RS400_VISUAL_PRESET_CUSTOM )
+                                || ( preset_value->type == RS2_OPTION_TYPE_INTEGER
+                                     && preset_value->as_integer == RS2_RS400_VISUAL_PRESET_CUSTOM ) );
+                        if( ! custom )
+                        {
+                            reset_noise_density();
+                        }
                     }
 
                     if (sub->draw_option(RS2_OPTION_VISUAL_PRESET, dev.is<playback>() || update_read_only_options, error_message, *viewer.not_model))
@@ -2277,6 +2293,429 @@ namespace rs2
         return panel_height;
     }
 
+
+    namespace {
+
+    noise_density::depth_settings read_depth_settings( advanced_mode & advanced )
+    {
+        noise_density::depth_settings camera;
+        camera.controls = advanced.get_depth_control();
+        camera.rsm = advanced.get_rsm();
+        camera.rsvc = advanced.get_rau_support_vector_control();
+        camera.color = advanced.get_color_control();
+        camera.rctc = advanced.get_rau_thresholds_control();
+        camera.sctc = advanced.get_slo_color_thresholds_control();
+        camera.spc = advanced.get_slo_penalty_control();
+        camera.hdad = advanced.get_hdad();
+        return camera;
+    }
+
+    // Writes the groups of `out` that differ from what the camera has
+    void write_depth_settings( advanced_mode & advanced,
+                               const noise_density::depth_settings & out,
+                               const noise_density::depth_settings & camera )
+    {
+        auto changed = []( const auto & a, const auto & b ) { return std::memcmp( &a, &b, sizeof( a ) ) != 0; };
+        if( changed( out.controls, camera.controls ) )
+            advanced.set_depth_control( out.controls );
+        if( changed( out.rsm, camera.rsm ) )
+            advanced.set_rsm( out.rsm );
+        if( changed( out.rsvc, camera.rsvc ) )
+            advanced.set_rau_support_vector_control( out.rsvc );
+        if( changed( out.color, camera.color ) )
+            advanced.set_color_control( out.color );
+        if( changed( out.rctc, camera.rctc ) )
+            advanced.set_rau_thresholds_control( out.rctc );
+        if( changed( out.sctc, camera.sctc ) )
+            advanced.set_slo_color_thresholds_control( out.sctc );
+        if( changed( out.spc, camera.spc ) )
+            advanced.set_slo_penalty_control( out.spc );
+        if( changed( out.hdad, camera.hdad ) )
+            advanced.set_hdad( out.hdad );
+    }
+
+    std::string percent( float fraction )
+    {
+        return rsutils::string::from() << std::fixed << std::setprecision( 1 ) << 100.f * fraction << "%";
+    }
+
+    }  // namespace
+
+    void device_model::reset_noise_density()
+    {
+        _noise_density.reset();
+        _noise_density_ui = 0;
+        _noise_density_nudge_time = -1.0;
+        _noise_density_showing_base = false;
+        _auto_search.reset();
+        _auto_window.reset();
+        _auto_can_undo = false;
+        _auto_status.clear();
+    }
+
+    // One slider under the preset (see common/noise-density.h): it moves the loaded preset toward
+    // High Accuracy (-100) and past it (-150), or toward more depth (+100). Viewer only, through the
+    // advanced-mode API.
+    float device_model::draw_noise_density_panel( float panel_width, viewer_model & viewer, std::string & error_message )
+    {
+        if( dev.is< playback >() || ! dev.is< advanced_mode >() )
+            return 0.f;
+        auto advanced = dev.as< advanced_mode >();
+        bool enabled = false;
+        try
+        {
+            enabled = advanced.is_enabled();
+        }
+        catch( ... )
+        {
+        }
+        if( ! enabled )
+            return 0.f;
+
+        static const char * const label = "Accuracy / Density";
+        static const char * const tooltip
+            = "Refines the loaded preset. 0 is the loaded preset, -100 is High Accuracy.\n"
+              "Past -100, stricter than High Accuracy, one setting at a time: left-right to -110,\n"
+              "neighbor to -135, then K1 (scanline P1) to -150. Moving left never loosens a\n"
+              "threshold the loaded preset already has stricter.\n"
+              "Right of 0, in order: neighbor and RSM remove, then the primary match checks (second\n"
+              "peak, left-right, Robbins-Monro), then median, for the most depth. Each stage is as\n"
+              "long as the room the loaded preset leaves it: from High Accuracy +40, +80, +100.\n"
+              "Selecting a preset or loading a JSON puts it back at 0.\n"
+              "Click the slider, then use Left / Right for steps of 1 (Shift: 10).";
+        static const char * const ab_tooltip
+            = "A/B: flip the camera between the loaded preset (A) and the slider's position (B),\n"
+              "to compare them on the live depth. After Remove false depth, A is the preset from\n"
+              "before it and B its result. Key: B, with the mouse over this row.\n"
+              "Moving the slider goes back to B.";
+
+        const float row_height = 25.f;
+        // The slider's range: -150 (strictest) to +100 (most depth)
+        const int ui_min = static_cast< int >( std::lround( noise_density::strictest * 100.f ) );
+        const int ui_max = 100;
+        // Room for the whole label, then a gap before the slider; the slider takes the rest
+        const float label_width = std::max( 110.f, 5.f + ImGui::CalcTextSize( label ).x + 10.f );
+        const auto start = ImGui::GetCursorPos();
+        const auto row_min = ImGui::GetCursorScreenPos();
+        ImGui::PushStyleColor( ImGuiCol_Text, light_grey );
+        ImGui::PushStyleColor( ImGuiCol_FrameBg, sensor_bg );
+
+        ImGui::SetCursorPos( { start.x + 5.f, start.y + 4.f } );
+        ImGui::Text( "%s", label );
+        if( ImGui::IsItemHovered() )
+            RsImGui::CustomTooltip( "%s", tooltip );
+
+        bool const auto_running = _auto_search != nullptr;
+        disable_guard slider_disabled( auto_running );
+        ImGui::SetCursorPos( { start.x + label_width, start.y } );
+        const float ab_width = 30.f;  // the A/B button, after the slider
+        ImGui::PushItemWidth( std::max( 60.f, panel_width - label_width - 20.f - ab_width - 5.f ) );
+        std::string const slider_id = rsutils::string::from() << "##noise_density" << id;
+        ImGui::SliderInt( slider_id.c_str(), &_noise_density_ui, ui_min, ui_max );
+        bool const released = ImGui::IsItemDeactivatedAfterEdit();
+        // Fine steps with the arrow keys while the slider has keyboard focus (click it first)
+        float nudged = static_cast< float >( _noise_density_ui );
+        bool const stepped = RsImGui::SliderArrowNudge( &nudged,
+                                                               static_cast< float >( ui_min ),
+                                                               static_cast< float >( ui_max ),
+                                                               ImGui::GetIO().KeyShift ? 10.f : 1.f );
+        bool const hovered = ImGui::IsItemHovered();
+        ImGui::PopItemWidth();
+        if( hovered )
+            RsImGui::CustomTooltip( "%s", tooltip );
+
+        // A/B: the button shows what the camera has now, highlighted while it is the loaded preset
+        ImGui::SameLine( 0.f, 5.f );
+        std::string const ab_id = rsutils::string::from() << ( _noise_density_showing_base ? "A" : "B" )
+                                                          << "##noise_density_ab" << id;
+        ImGui::PushStyleColor( ImGuiCol_Button, _noise_density_showing_base ? light_blue : sensor_bg );
+        bool flip_ab = ImGui::Button( ab_id.c_str(), { ab_width, 0.f } );
+        ImGui::PopStyleColor();
+        bool const ab_hovered = ImGui::IsItemHovered();
+        if( ab_hovered )
+        {
+            std::string const ab_text = std::string( _noise_density_showing_base
+                                                         ? "Now: A (the loaded preset). Click for B.\n\n"
+                                                         : "Now: B (the slider's position). Click for A.\n\n" )
+                                      + ab_tooltip;
+            RsImGui::CustomTooltip( "%s", ab_text.c_str() );
+        }
+        // The key works while the mouse is over this row and no text is being typed
+        bool const row_hovered = ImGui::IsMouseHoveringRect( row_min, { row_min.x + panel_width, row_min.y + row_height } );
+        if( row_hovered && ! auto_running && ! ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed( ImGuiKey_B, false ) )
+            flip_ab = true;
+        slider_disabled.end();
+
+        // Write the shown position to the camera: read all the groups, write the ones that change
+        auto apply = [&]()
+        {
+            try
+            {
+                auto const camera = read_depth_settings( advanced );
+                auto const out = _noise_density.move( camera, _noise_density_ui / 100.f, _noise_density_showing_base );
+                write_depth_settings( advanced, out, camera );
+                get_curr_advanced_controls = true;
+            }
+            catch( const error & e )
+            {
+                error_message = error_to_string( e );
+            }
+            _noise_density_ui = static_cast< int >( std::lround( _noise_density.position() * 100.f ) );
+        };
+
+        // Talk to the camera once, when the slider is released
+        if( released )
+        {
+            _noise_density_nudge_time = -1.0;
+            _noise_density_showing_base = false;
+            apply();
+        }
+
+        if( flip_ab )
+        {
+            _noise_density_nudge_time = -1.0;
+            _noise_density_showing_base = ! _noise_density_showing_base;
+            apply();
+        }
+
+        // An arrow step is shown at once but written only once the keys have been quiet for a
+        // moment, so a held key is one write rather than one per step
+        if( stepped )
+        {
+            _noise_density_showing_base = false;
+            _noise_density_ui = static_cast< int >( nudged );
+            _noise_density_nudge_time = ImGui::GetTime();
+        }
+        else if( _noise_density_nudge_time >= 0.0 && ImGui::GetTime() - _noise_density_nudge_time >= 0.3 )
+        {
+            _noise_density_nudge_time = -1.0;
+            apply();
+        }
+
+        // ---- Remove false depth: tighten a few settings, measured on the live depth (false-depth.h)
+        static const char * const auto_tooltip
+            = "Removes false depth (specks and flicker) while keeping the fill: tries one step at a\n"
+              "time on K1, neighbor, second peak, RSM remove and left-right, measuring the whole\n"
+              "depth frame, and keeps a step only while the good fill stays within Max fill loss of\n"
+              "the loaded preset's. If more than K1 changed, it also tries K1 alone and keeps it when\n"
+              "it does as well. Stream depth, keep the camera and scene still, and turn\n"
+              "post-processing off.\n"
+              "Takes about 20-40 seconds. The result is the slider's new 0; Undo puts the preset back.";
+        static const char * const fill_loss_tooltip
+            = "Max fill loss: how much of the loaded preset's good depth Remove false depth may give\n"
+              "up to remove false depth. Higher removes more false depth but leaves more holes.\n"
+              "Ctrl+click to type a value.";
+        false_depth::params auto_params;
+        auto_params.fill_budget = _auto_fill_loss / 100.f;
+        ImGui::SetCursorPos( { start.x + 5.f, start.y + row_height + 5.f } );
+        std::string const auto_id = rsutils::string::from() << ( auto_running ? "Cancel" : "Remove false depth" )
+                                                            << "##noise_density_auto" << id;
+        bool const auto_clicked = ImGui::Button( auto_id.c_str() );
+        if( ImGui::IsItemHovered() )
+            RsImGui::CustomTooltip( "%s", auto_tooltip );
+        // Max fill loss, right after the button; fixed while a run uses it. Undo, when there is one,
+        // ends the row.
+        bool const show_undo = ! auto_running && _auto_can_undo;
+        const float undo_width = 50.f;
+        disable_guard fill_loss_disabled( auto_running );
+        ImGui::SameLine( 0.f, 10.f );
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text( "Max fill loss" );
+        if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) )
+            RsImGui::CustomTooltip( "%s", fill_loss_tooltip );
+        ImGui::SameLine( 0.f, 5.f );
+        ImGui::PushItemWidth( std::max( 60.f, start.x + panel_width - 20.f - ImGui::GetCursorPosX()
+                                                  - ( show_undo ? undo_width + 5.f : 0.f ) ) );
+        std::string const fill_loss_id = rsutils::string::from() << "##noise_density_fill_loss" << id;
+        ImGui::SliderFloat( fill_loss_id.c_str(), &_auto_fill_loss, 0.5f, 10.f, "%.1f%%" );
+        _auto_fill_loss = std::min( 10.f, std::max( 0.5f, _auto_fill_loss ) );
+        if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) )
+            RsImGui::CustomTooltip( "%s", fill_loss_tooltip );
+        ImGui::PopItemWidth();
+        fill_loss_disabled.end();
+        bool undo_clicked = false;
+        if( show_undo )
+        {
+            ImGui::SameLine( 0.f, 5.f );
+            std::string const undo_id = rsutils::string::from() << "Undo##noise_density_auto_undo" << id;
+            undo_clicked = ImGui::Button( undo_id.c_str(), { undo_width, 0.f } );
+        }
+        if( ! _auto_status.empty() )
+        {
+            ImGui::SetCursorPosX( start.x + 5.f );
+            ImGui::PushTextWrapPos( start.x + panel_width - 10.f );
+            ImGui::TextWrapped( "%s", _auto_status.c_str() );
+            ImGui::PopTextWrapPos();
+        }
+        float const panel_height = ImGui::GetCursorPosY() - start.y;
+
+        // Ends a run, or undoes one: writes `target`, and the slider starts over from it
+        auto finish = [&]( const noise_density::depth_settings & target, const std::string & status )
+        {
+            try
+            {
+                write_depth_settings( advanced, target, read_depth_settings( advanced ) );
+                get_curr_advanced_controls = true;
+            }
+            catch( const error & e )
+            {
+                error_message = error_to_string( e );
+            }
+            _auto_search.reset();
+            _auto_window.reset();
+            _noise_density.reset();
+            _noise_density_ui = 0;
+            _noise_density_nudge_time = -1.0;
+            _noise_density_showing_base = false;
+            _auto_status = status;
+        };
+
+        if( auto_clicked && auto_running )
+            finish( _auto_original, "Cancelled: the preset is back." );
+        else if( auto_clicked )
+        {
+            try
+            {
+                _auto_original = read_depth_settings( advanced );
+                _auto_search.reset( new false_depth::search( _auto_original, auto_params ) );
+                _auto_window.reset();
+                _auto_skip = auto_params.settle;
+                _auto_last_frame = 0;
+                _auto_last_frame_time = ImGui::GetTime();
+                _auto_can_undo = false;
+                _auto_status = "Measuring the loaded preset...";
+            }
+            catch( const error & e )
+            {
+                error_message = error_to_string( e );
+            }
+        }
+        if( undo_clicked )
+        {
+            finish( _auto_original, "Undone: the preset is back." );
+            _auto_can_undo = false;
+        }
+
+        // A run: one depth frame at a time, from the stream the Viewer shows for this camera. A camera
+        // error (a failed write, a disconnect) stops it and puts the preset back.
+        if( _auto_search )
+        try
+        {
+            rs2::frame depth;
+            std::string const serial
+                = dev.supports( RS2_CAMERA_INFO_SERIAL_NUMBER ) ? dev.get_info( RS2_CAMERA_INFO_SERIAL_NUMBER ) : "";
+            for( auto & kv : viewer.streams )
+            {
+                auto & s = kv.second;
+                if( ! s.dev || ! s.texture || s.profile.stream_type() != RS2_STREAM_DEPTH )
+                    continue;
+                auto & d = s.dev->dev;
+                if( ! d.supports( RS2_CAMERA_INFO_SERIAL_NUMBER ) || d.get_info( RS2_CAMERA_INFO_SERIAL_NUMBER ) != serial )
+                    continue;
+                auto f = s.texture->get_last_frame();
+                if( f && f.get_profile().format() == RS2_FORMAT_Z16 )
+                    depth = f;
+            }
+            double const now = ImGui::GetTime();
+            if( ! depth || depth.get_frame_number() == _auto_last_frame )
+            {
+                if( now - _auto_last_frame_time > 3.0 )
+                    finish( _auto_original, "Stopped: no depth frames. Start the depth stream, then try again." );
+            }
+            else
+            {
+                _auto_last_frame = depth.get_frame_number();
+                _auto_last_frame_time = now;
+                auto const vf = depth.as< video_frame >();
+                int const w = vf.get_width(), h = vf.get_height();
+                if( _auto_window && ( _auto_window->width() != w || _auto_window->height() != h ) )
+                    _auto_window.reset();  // the resolution changed: measure again
+                if( _auto_skip > 0 )
+                    --_auto_skip;
+                else
+                {
+                    if( ! _auto_window )
+                        _auto_window.reset( new false_depth::window( w, h, auto_params ) );
+                    _auto_window->add( static_cast< const uint16_t * >( depth.get_data() ) );
+                    if( _auto_window->frames() >= auto_params.frames )
+                    {
+                        if( _auto_window->moved() )
+                            finish( _auto_original, "Stopped: the camera or scene moved. Keep both still and try again." );
+                        else
+                        {
+                            _auto_search->measured( _auto_window->result() );
+                            _auto_window.reset();
+                            auto & search = *_auto_search;
+                            if( search.done() )
+                            {
+                                // Say what changed and what it did, then make it the slider's new 0
+                                auto const result = search.result();
+                                auto const describe = [&]( const noise_density::depth_settings & to_settings )
+                                {
+                                    std::string out;
+                                    for( size_t i = 0; i < false_depth::TUNED_COUNT; ++i )
+                                    {
+                                        auto const from = false_depth::tuned_value( _auto_original, i );
+                                        auto const to = false_depth::tuned_value( to_settings, i );
+                                        if( from != to )
+                                            out += rsutils::string::from() << ( out.empty() ? "" : ", " )
+                                                                           << false_depth::tuned_name( i ) << " " << from
+                                                                           << "->" << to;
+                                    }
+                                    return out;
+                                };
+                                std::string const changes = describe( result );
+                                bool const changed = ! changes.empty();
+                                // K1 alone against the combined steps, when it was tried
+                                std::string k1_alone;
+                                if( search.k1_alone_chosen() )
+                                    k1_alone = rsutils::string::from()
+                                            << " K1 alone did as well as the combined steps ("
+                                            << describe( search.combined_result() ) << ", false depth "
+                                            << percent( search.combined_stats().false_depth ) << "), so only K1 changed.";
+                                else if( search.k1_alone_tried() )
+                                    k1_alone = rsutils::string::from()
+                                            << " K1 alone left more false depth ("
+                                            << percent( search.k1_alone_stats().false_depth ) << ").";
+                                std::string const status
+                                    = changed ? std::string( rsutils::string::from()
+                                                             << "False depth " << percent( search.baseline().false_depth )
+                                                             << " -> " << percent( search.result_stats().false_depth )
+                                                             << ", good fill " << percent( search.baseline().good ) << " -> "
+                                                             << percent( search.result_stats().good ) << " (" << changes << ")."
+                                                             << k1_alone )
+                                              : std::string( rsutils::string::from()
+                                                             << "No step removed false depth within the fill budget (false depth "
+                                                             << percent( search.baseline().false_depth ) << "). Nothing changed." );
+                                finish( result, status );
+                                _auto_can_undo = changed;
+                                // A/B: A is the preset from before, B the result
+                                if( changed )
+                                    _noise_density.compare_with( _auto_original );
+                            }
+                            else
+                            {
+                                write_depth_settings( advanced, search.next(), read_depth_settings( advanced ) );
+                                get_curr_advanced_controls = true;
+                                _auto_skip = auto_params.settle;
+                                _auto_status = rsutils::string::from()
+                                            << "Measuring step " << search.measurements() << " (false depth now "
+                                            << percent( search.result_stats().false_depth ) << ")...";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch( const error & e )
+        {
+            error_message = error_to_string( e );
+            finish( _auto_original, "Stopped: the camera reported an error." );
+        }
+
+        ImGui::PopStyleColor( 2 );
+        return panel_height + 5.f;
+    }
 
     bool rs2::device_model::is_streaming() const
     {
@@ -2558,6 +2997,9 @@ namespace rs2
             ImGui::SetCursorPos(advanced_mode_pos);
             const float advanced_mode_panel_height = draw_preset_panel(panel_width, window, error_message, viewer, update_read_only_options, load_json_if_streaming, json_loading);
             ImGui::SetCursorPos({ advanced_mode_pos.x, advanced_mode_pos.y + advanced_mode_panel_height });
+            const float noise_density_pos_y = ImGui::GetCursorPosY();
+            const float noise_density_height = draw_noise_density_panel( panel_width, viewer, error_message );
+            ImGui::SetCursorPos( { advanced_mode_pos.x, noise_density_pos_y + noise_density_height } );
         }
 
         ////////////////////////////////////////
