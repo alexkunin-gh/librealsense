@@ -27,8 +27,12 @@
 // The search starts from the loaded preset. Each round it tries one step on each setting below,
 // toward its strict end, keeps the step that removes the most false depth while the good fill stays
 // at least (1 - fill_budget) of the loaded preset's, and stops when the best step removes less than
-// min_gain of the frame or after max_rounds. A setting the preset already has at or past its end
-// is never moved: nothing is loosened.
+// min_gain of the frame or after max_rounds. A setting the preset already has at or past its end is
+// never moved: nothing is loosened.
+//
+// One window of frames is noisy, by a few tenths of a percent of the frame. So the loaded preset is
+// measured twice, and the best step of a round is measured once more and kept only if the two
+// measurements together still pass; if not, the next best step of the round is tried.
 //
 // When the search ends with more than K1 changed, it also tries K1 alone from the loaded preset, one
 // step at a time by the same rules, the way field tuning often starts. K1 alone is the result when
@@ -48,10 +52,10 @@ struct params
     float continuity = 0.02f;      // neighbours within this fraction of depth are one surface
     float good_valid_ratio = 0.8f; // a pixel valid in this share of the frames is steady
     float moved_ratio = 0.1f;      // this share of pixels changing depth by over 5% means motion
-    float fill_budget = 0.02f;     // good fill may drop this fraction of the loaded preset's
+    float fill_budget = 0.03f;     // good fill may drop this fraction of the loaded preset's
     float min_gain = 0.002f;       // a step must remove this much false depth (fraction of frame)
     int max_rounds = 8;
-    int frames = 15;               // frames measured per setting
+    int frames = 25;               // frames measured per setting
     int settle = 3;                // frames skipped after a write
 };
 
@@ -243,32 +247,76 @@ public:
         }
     }
 
-    bool done() const { return _done; }
-    const noise_density::depth_settings & next() const { return _done ? _current : _next; }
+    bool done() const { return _phase == DONE; }
+    const noise_density::depth_settings & next() const { return _phase == DONE ? _current : _next; }
 
     void measured( const stats & s )
     {
-        if( _done )
-            return;
-        if( ! _has_baseline )
+        switch( _phase )
         {
-            _baseline = _current_stats = s;
-            _has_baseline = true;
+        case BASELINE:  // measured twice, like every step that is kept
+            _first = s;
+            _phase = BASELINE_AGAIN;
+            ++_measurements;
+            return;
+        case BASELINE_AGAIN:
+            _baseline = _current_stats = average( _first, s );
             start_round();
             return;
-        }
-        if( _k1_phase )
+        case ROUND:
+            if( _rounds == 0 && _trying == TUNED_K1 )
+            {
+                _first_k1 = s;  // K1 alone from the preset starts with this step
+                _has_first_k1 = true;
+            }
+            _tried.push_back( { _trying, s } );
+            try_next();
+            return;
+        case CONFIRM:
         {
-            k1_measured( s );
+            auto const both = average( _tried[_confirming].second, s );
+            if( passes( both, _current_stats ) )
+            {
+                _current = stepped( _tried[_confirming].first );
+                _current_stats = both;
+                ++_rounds;
+                start_round();
+            }
+            else
+            {
+                // The second measurement did not hold it up: try the next best of the round
+                _tried.erase( _tried.begin() + _confirming );
+                choose();
+            }
             return;
         }
-        if( _rounds == 0 && _trying == TUNED_K1 )
+        case K1:
+            if( passes( s, _k1_stats ) )
+            {
+                _first = s;
+                _next = stepped( _k1, TUNED_K1 );
+                _phase = K1_AGAIN;
+                ++_measurements;
+            }
+            else
+                k1_done();
+            return;
+        case K1_AGAIN:
         {
-            _first_k1 = s;  // K1 alone from the preset starts with this step
-            _has_first_k1 = true;
+            auto const both = average( _first, s );
+            if( passes( both, _k1_stats ) )
+            {
+                _k1 = stepped( _k1, TUNED_K1 );
+                _k1_stats = both;
+                next_k1();
+            }
+            else
+                k1_done();
+            return;
         }
-        _tried.push_back( { _trying, s } );
-        try_next();
+        case DONE:
+            return;
+        }
     }
 
     // The settings the search ended with: the loaded preset if nothing helped
@@ -285,10 +333,27 @@ public:
     const noise_density::depth_settings & combined_result() const { return _combined; }
     const stats & combined_stats() const { return _combined_stats; }
 
-    // How far through the search, for a progress line: measurements done and at most to go
+    // How far through the search, for a progress line: measurements done
     int measurements() const { return _measurements; }
 
 private:
+    enum phase { BASELINE, BASELINE_AGAIN, ROUND, CONFIRM, K1, K1_AGAIN, DONE };
+
+    static stats average( const stats & a, const stats & b )
+    {
+        stats r;
+        r.good = 0.5f * ( a.good + b.good );
+        r.false_depth = 0.5f * ( a.false_depth + b.false_depth );
+        return r;
+    }
+
+    // Within the fill budget, and removing at least min_gain of the frame from `from`
+    bool passes( const stats & s, const stats & from ) const
+    {
+        return s.good >= _baseline.good * ( 1.f - _p.fill_budget )
+            && from.false_depth - s.false_depth >= _p.min_gain;
+    }
+
     bool can_step( size_t i ) const
     {
         if( _step[i] == 0 )
@@ -310,6 +375,7 @@ private:
 
     void start_round()
     {
+        _phase = ROUND;
         _tried.clear();
         _queue.clear();
         if( _rounds < _p.max_rounds )
@@ -329,15 +395,20 @@ private:
             ++_measurements;
             return;
         }
-        // The round is over: keep the step that removed the most false depth within the budget
-        float const min_good = _baseline.good * ( 1.f - _p.fill_budget );
+        choose();
+    }
+
+    // The round is over: measure the step that removed the most false depth within the budget once
+    // more, and keep it if both measurements together still pass
+    void choose()
+    {
         int best = -1;
-        float best_gain = _p.min_gain;
+        float best_gain = 0.f;
         for( size_t k = 0; k < _tried.size(); ++k )
         {
             auto const & t = _tried[k];
             float const gain = _current_stats.false_depth - t.second.false_depth;
-            if( t.second.good >= min_good && gain >= best_gain )
+            if( passes( t.second, _current_stats ) && ( best < 0 || gain > best_gain ) )
             {
                 best_gain = gain;
                 best = int( k );
@@ -348,10 +419,10 @@ private:
             combined_done();
             return;
         }
-        _current = stepped( _tried[best].first );
-        _current_stats = _tried[best].second;
-        ++_rounds;
-        start_round();
+        _confirming = size_t( best );
+        _next = stepped( _tried[_confirming].first );
+        _phase = CONFIRM;
+        ++_measurements;
     }
 
     // The combined steps are over: try K1 alone if they changed more than K1
@@ -365,20 +436,22 @@ private:
                 others = true;
         if( ! others || _step[TUNED_K1] == 0 )
         {
-            _done = true;
+            _phase = DONE;
             return;
         }
-        _k1_phase = _k1_tried = true;
+        _k1_tried = true;
         _k1 = _start;
         _k1_stats = _baseline;
+        _phase = K1;
         if( _has_first_k1 )
-            k1_measured( _first_k1 );  // measured in the first round already
+            measured( _first_k1 );  // its first step was measured in the first round
         else
             next_k1();
     }
 
     void next_k1()
     {
+        _phase = K1;
         if( tuned_value( _k1, TUNED_K1 ) == tuned_end( TUNED_K1 ) )
         {
             k1_done();
@@ -388,23 +461,9 @@ private:
         ++_measurements;
     }
 
-    void k1_measured( const stats & s )
-    {
-        float const min_good = _baseline.good * ( 1.f - _p.fill_budget );
-        if( s.good >= min_good && _k1_stats.false_depth - s.false_depth >= _p.min_gain )
-        {
-            _k1 = stepped( _k1, TUNED_K1 );
-            _k1_stats = s;
-            next_k1();
-        }
-        else
-            k1_done();
-    }
-
     void k1_done()
     {
-        _k1_phase = false;
-        _done = true;
+        _phase = DONE;
         if( tuned_value( _k1, TUNED_K1 ) != tuned_value( _start, TUNED_K1 )
             && _k1_stats.false_depth <= _combined_stats.false_depth + _p.min_gain )
         {
@@ -416,17 +475,16 @@ private:
 
     params _p;
     noise_density::depth_settings _start, _current, _next;
-    stats _baseline, _current_stats;
-    bool _has_baseline = false;
-    bool _done = false;
+    stats _baseline, _current_stats, _first;
+    phase _phase = BASELINE;
     int _rounds = 0;
-    int _measurements = 0;
+    int _measurements = 1;
     std::array< int, TUNED_COUNT > _step = {};
-    size_t _trying = 0;
+    size_t _trying = 0, _confirming = 0;
     std::vector< size_t > _queue;
     std::vector< std::pair< size_t, stats > > _tried;
     // K1 alone
-    bool _k1_phase = false, _k1_tried = false, _k1_chosen = false, _has_first_k1 = false;
+    bool _k1_tried = false, _k1_chosen = false, _has_first_k1 = false;
     noise_density::depth_settings _k1 = {}, _combined = {};
     stats _k1_stats, _combined_stats, _first_k1;
 };

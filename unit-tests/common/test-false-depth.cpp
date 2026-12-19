@@ -175,7 +175,7 @@ TEST_CASE( "a setting that removes false depth without fill loss is kept", "[fal
     CHECK( s.result_stats().false_depth < s.baseline().false_depth );
 }
 
-TEST_CASE( "a setting that costs more than 2% of the fill is not used", "[false-depth]" )
+TEST_CASE( "a setting that costs more than the fill budget (3%) is not used", "[false-depth]" )
 {
     // neighbor removes the most false depth but eats fill; K1 removes less, for free
     auto scene = []( const depth_settings & d ) {
@@ -187,7 +187,7 @@ TEST_CASE( "a setting that costs more than 2% of the fill is not used", "[false-
         return r;
     };
     auto s = run( d455_default(), scene );
-    CHECK( s.result_stats().good >= 0.98f * 0.80f );
+    CHECK( s.result_stats().good >= 0.97f * 0.80f );
     CHECK( s.result().spc.sloK1Penalty == 400 );
     CHECK( s.result().controls.deepSeaNeighborThreshold < 100 );
 }
@@ -238,7 +238,8 @@ TEST_CASE( "the search ends within its rounds", "[false-depth]" )
     params p;
     auto s = run( d455_default(), scene, p );
     CHECK( s.rounds() <= p.max_rounds );
-    CHECK( measurements <= 1 + p.max_rounds * int( TUNED_COUNT ) + 4 );  // + K1 alone
+    // the preset twice, each round a step per setting and its confirmations, then K1 alone (twice a step)
+    CHECK( measurements <= 2 + p.max_rounds * 2 * int( TUNED_COUNT ) + 8 );
 }
 
 TEST_CASE( "the fill budget is the user's: a larger one allows a step that costs more fill", "[false-depth]" )
@@ -251,7 +252,7 @@ TEST_CASE( "the fill budget is the user's: a larger one allows a step that costs
         r.good = 0.80f * ( 1.f - 0.04f * nb / 148.f );
         return r;
     };
-    auto strict = run( d455_default(), scene );  // the default: 2%
+    auto strict = run( d455_default(), scene );  // the default: 3%
     CHECK( strict.result().controls.deepSeaNeighborThreshold == 7 );
 
     params loose;
@@ -329,5 +330,57 @@ TEST_CASE( "K1 alone keeps to the fill budget", "[false-depth]" )
     };
     auto s = run( d455_default(), scene );
     REQUIRE( s.k1_alone_tried() );
-    CHECK( s.k1_alone_stats().good >= 0.98f * 0.80f );
+    CHECK( s.k1_alone_stats().good >= 0.97f * 0.80f );
+}
+
+// ---- noise: every kept step is measured twice
+
+TEST_CASE( "the loaded preset is measured twice", "[false-depth]" )
+{
+    auto start = d455_default();
+    search s( start );
+    stats r;
+    r.false_depth = 0.05f;
+    r.good = 0.8f;
+    s.measured( r );
+    CHECK( ! s.done() );
+    CHECK( std::memcmp( &s.next(), &start, sizeof( start ) ) == 0 );
+}
+
+TEST_CASE( "a step that only looked good once is not kept", "[false-depth]" )
+{
+    // K1 145's first measurement is lucky; measured again, it removes nothing
+    int k1_measurements = 0;
+    auto scene = [&]( const depth_settings & d ) {
+        stats r;
+        r.good = 0.80f;
+        r.false_depth = 0.10f;
+        if( d.spc.sloK1Penalty == 145 && ++k1_measurements == 1 )
+            r.false_depth = 0.097f;
+        return r;
+    };
+    auto start = d455_default();
+    auto s = run( start, scene );
+    CHECK( k1_measurements == 2 );
+    CHECK( std::memcmp( &s.result(), &start, sizeof( start ) ) == 0 );
+}
+
+TEST_CASE( "when the best step does not hold up, the next best is tried", "[false-depth]" )
+{
+    // K1 145 looks best once, then much worse; RSM remove 87 is steadily good
+    int k1_measurements = 0;
+    auto scene = [&]( const depth_settings & d ) {
+        stats r;
+        r.good = 0.80f;
+        r.false_depth = 0.10f;
+        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
+            r.false_depth = ++k1_measurements == 1 ? 0.085f : 0.12f;  // together: worse than the preset
+        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 )
+            r.false_depth = 0.09f;
+        return r;
+    };
+    auto s = run( d455_default(), scene );
+    CHECK( s.result().rsm.removeThresh == 87 );
+    CHECK( s.result().spc.sloK1Penalty == 60 );
+    CHECK( s.result_stats().false_depth == Approx( 0.09f ) );
 }
