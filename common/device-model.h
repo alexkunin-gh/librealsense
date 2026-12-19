@@ -16,6 +16,8 @@
 #include "hdr-model.h"
 #include "intent-model.h"
 #include "textual-icons.h"
+#include "noise-density.h"
+#include "false-depth.h"
 
 ImVec4 from_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool consistent_color = false);
 ImVec4 operator+(const ImVec4& c, float v);
@@ -383,6 +385,20 @@ namespace rs2
         bool metadata_supported = false;
         bool get_curr_advanced_controls = true;
         std::string _last_visual_preset;
+        noise_density::slider _noise_density;  // Viewer-only depth accuracy / density slider
+        int _noise_density_ui = 0;             // what the slider shows, -150..100
+        double _noise_density_nudge_time = -1;  // ImGui time of the last arrow-key step not yet written
+        bool _noise_density_showing_base = false;  // A/B: the camera has the loaded preset, not the slider's position
+        // Remove false depth (common/false-depth.h), Viewer only
+        std::unique_ptr< false_depth::search > _auto_search;   // set while it runs
+        std::unique_ptr< false_depth::window > _auto_window;   // the frames measured for one setting
+        noise_density::depth_settings _auto_original = {};     // what the camera had before, for Cancel and Undo
+        bool _auto_can_undo = false;
+        int _auto_skip = 0;                                    // frames still to skip after a write
+        unsigned long long _auto_last_frame = 0;
+        double _auto_last_frame_time = 0;
+        std::string _auto_status;
+        float _auto_fill_loss = 2.f;                           // % of good fill a run may lose; the user's, kept across presets
         device dev;
         std::string id;
         bool is_recording = false;
@@ -421,6 +437,8 @@ namespace rs2
                                 std::string& error_message,
                                 viewer_model& viewer);
         void play_defaults(viewer_model& view);
+        float draw_noise_density_panel( float panel_width, viewer_model & viewer, std::string & error_message );
+        void reset_noise_density();  // a preset or JSON was loaded: the slider and Remove false depth start over
         float draw_preset_panel(float panel_width,
             ux_window& window,
             std::string& error_message,
