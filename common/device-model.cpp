@@ -2546,7 +2546,7 @@ namespace rs2
               "the loaded preset's. If more than K1 changed, it also tries K1 alone and keeps it when\n"
               "it does as well. Stream depth, keep the camera and scene still, and turn\n"
               "post-processing off.\n"
-              "Takes about 20-40 seconds. The result is the slider's new 0; Undo puts the preset back.";
+              "Takes about 30-60 seconds. The result is the slider's new 0; Undo puts the preset back.";
         static const char * const fill_loss_tooltip
             = "Max fill loss: how much of the loaded preset's good depth Remove false depth may give\n"
               "up to remove false depth. Higher removes more false depth but leaves more holes.\n"

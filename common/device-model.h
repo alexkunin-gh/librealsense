@@ -398,7 +398,7 @@ namespace rs2
         unsigned long long _auto_last_frame = 0;
         double _auto_last_frame_time = 0;
         std::string _auto_status;
-        float _auto_fill_loss = 2.f;                           // % of good fill a run may lose; the user's, kept across presets
+        float _auto_fill_loss = 3.f;                           // % of good fill a run may lose; the user's, kept across presets
         device dev;
         std::string id;
         bool is_recording = false;
