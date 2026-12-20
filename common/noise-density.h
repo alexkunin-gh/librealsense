@@ -20,8 +20,9 @@
 //          the field). From -1 on only three settings move on, one at a time, to strict_end():
 //          left-right to -1.1 (one field-tuned preset), neighbor to -1.35 (its high-neighbor variant),
 //          then K1 (scanline P1) to -1.5.
-//   +1     the dense end. Only the six thresholds below move, in three stages: up to +0.4 neighbor
-//          and RSM remove (floor_6, from High Accuracy, is near +0.36); from +0.4 to +0.8 the
+//   +1     the dense end. Only the six thresholds below move, in three stages, and the texture
+//          check, which turns off in the first: up to +0.4 neighbor, RSM remove and texture count
+//          (floor_6, from High Accuracy, is near +0.36); from +0.4 to +0.8 the
 //          primary match checks, second peak, left-right and Robbins-Monro (floor_4 is near
 //          +0.79); from +0.8 to +1 median, last, for the most depth.
 //
@@ -385,6 +386,10 @@ inline depth_settings blend( const depth_settings & base, float position )
         for( size_t i = 0; i < KNOB_COUNT; ++i )
             k[i] = blend_one( i, k[i], dense_stage( i, position, stages ) );
         apply( k, r.controls, r.rsm );
+        // The texture check (on in Edge, off in every other SDK preset) turns off with neighbor and
+        // RSM remove: while it is on, loosening the match checks gives low-texture surfaces no depth
+        r.controls.textureCountThreshold
+            = lerp( base.controls.textureCountThreshold, 0u, stage_progress( position, 0.f, stages.primary_from ) );
     }
     return r;
 }

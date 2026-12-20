@@ -44,6 +44,8 @@
 //   second peak       how far the best match must be from the next best (against shadow flicker)
 //   RSM remove        how many neighbouring pixels must agree: the one spatial check
 //   left-right        how far the left and right matches may disagree (5 in field-tuned presets)
+//   median            how far the best match must be below the median cost (against flicker on
+//                     low-texture surfaces); up to High Accuracy's 796
 namespace rs2 {
 namespace false_depth {
 
@@ -194,19 +196,20 @@ enum tuned : size_t
     TUNED_SECOND_PEAK,
     TUNED_RSM_REMOVE,
     TUNED_LR_AGREE,
+    TUNED_MEDIAN,
     TUNED_COUNT
 };
 
 inline const char * tuned_name( size_t i )
 {
-    static const char * names[TUNED_COUNT] = { "K1", "neighbor", "second peak", "RSM remove", "left-right" };
+    static const char * names[TUNED_COUNT] = { "K1", "neighbor", "second peak", "RSM remove", "left-right", "median" };
     return i < TUNED_COUNT ? names[i] : "?";
 }
 
 // The strict end of each setting, and whether higher is stricter
 inline uint32_t tuned_end( size_t i )
 {
-    static const uint32_t ends[TUNED_COUNT] = { 400, 600, 900, 160, 5 };
+    static const uint32_t ends[TUNED_COUNT] = { 400, 600, 900, 160, 5, 796 };
     return ends[i];
 }
 
@@ -223,6 +226,7 @@ inline uint32_t & tuned_value( noise_density::depth_settings & d, size_t i )
     case TUNED_NEIGHBOR: return d.controls.deepSeaNeighborThreshold;
     case TUNED_SECOND_PEAK: return d.controls.deepSeaSecondPeakThreshold;
     case TUNED_RSM_REMOVE: return d.rsm.removeThresh;
+    case TUNED_MEDIAN: return d.controls.deepSeaMedianThreshold;
     default: return d.controls.lrAgreeThreshold;
     }
 }
@@ -304,7 +308,7 @@ public:
     int rounds() const { return _rounds; }
 
     // How far the result moved every setting of the loaded preset toward High Accuracy (0 to 1),
-    // before the five settings' own steps
+    // before the single settings' own steps
     float high_accuracy_share() const { return _share; }
 
     // How far through the search, for a progress line: measurements done
@@ -368,7 +372,7 @@ private:
     }
 
     // The loaded preset `share` of the way to High Accuracy (the slider's blend, which never
-    // loosens it), keeping any of the five settings the steps have made stricter
+    // loosens it), keeping any of the single settings the steps have made stricter
     noise_density::depth_settings toward_high_accuracy( float share ) const
     {
         auto d = noise_density::blend( _start, -share );

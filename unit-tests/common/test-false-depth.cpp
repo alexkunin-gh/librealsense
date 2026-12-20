@@ -217,6 +217,20 @@ TEST_CASE( "a setting that costs more than the fill budget (3%) is not used", "[
     CHECK( s.result().controls.deepSeaNeighborThreshold < 100 );
 }
 
+TEST_CASE( "median is one of the settings, up to High Accuracy's 796", "[false-depth]" )
+{
+    // Only median removes false depth, for free
+    auto scene = []( const depth_settings & d ) {
+        stats r;
+        r.false_depth = 0.10f - 0.0001f * ( float( d.controls.deepSeaMedianThreshold ) - 500.f );
+        r.good = 0.80f;
+        return r;
+    };
+    auto s = run( d455_default(), scene );
+    CHECK( s.result().controls.deepSeaMedianThreshold == 796 );
+    CHECK( s.result().spc.sloK1Penalty == 60 );
+}
+
 TEST_CASE( "nothing changes when nothing helps", "[false-depth]" )
 {
     auto scene = []( const depth_settings & ) {

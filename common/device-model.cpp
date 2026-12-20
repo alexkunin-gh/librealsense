@@ -2424,8 +2424,9 @@ namespace rs2
               "Past -100, stricter than High Accuracy, one setting at a time: left-right to -110,\n"
               "neighbor to -135, then K1 (scanline P1) to -150. Moving left never loosens a\n"
               "threshold the loaded preset already has stricter.\n"
-              "Right of 0, in order: neighbor and RSM remove, then the primary match checks (second\n"
-              "peak, left-right, Robbins-Monro), then median, for the most depth. Each stage is as\n"
+              "Right of 0, in order: neighbor and RSM remove (and the texture check, if the preset has\n"
+              "it on, as Edge does), then the primary match checks (second peak, left-right,\n"
+              "Robbins-Monro), then median, for the most depth. Each stage is as\n"
               "long as the room the loaded preset leaves it: from High Accuracy +40, +80, +100.\n"
               "Selecting a preset or loading a JSON puts it back at 0.\n"
               "Click the slider, then use Left / Right for steps of 1 (Shift: 10).";
@@ -2541,10 +2542,10 @@ namespace rs2
         // ---- Remove false depth: tighten a few settings, measured on the live depth (false-depth.h)
         static const char * const auto_tooltip
             = "Removes false depth (specks and flicker) while keeping the fill: tries one step at a\n"
-              "time on K1, neighbor, second peak, RSM remove and left-right, and a quarter of the way\n"
-              "toward High Accuracy, measuring the whole depth frame. Keeps the step that removes the\n"
-              "most false depth per fill lost, while the good fill stays within Max fill loss of the\n"
-              "loaded preset's. Stream depth, keep the camera and scene still, and turn\n"
+              "time on K1, neighbor, second peak, RSM remove, left-right and median, and a quarter of\n"
+              "the way toward High Accuracy, measuring the whole depth frame. Keeps the step that\n"
+              "removes the most false depth per fill lost, while the good fill stays within Max fill\n"
+              "loss of the loaded preset's. Stream depth, keep the camera and scene still, and turn\n"
               "post-processing off.\n"
               "Takes about 20-40 seconds. The result is the slider's new 0; Undo puts the preset back.";
         static const char * const fill_loss_tooltip
