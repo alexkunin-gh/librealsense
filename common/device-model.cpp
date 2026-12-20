@@ -2497,10 +2497,11 @@ namespace rs2
         static const char * const auto_tooltip
             = "Removes false depth (specks and flicker) while keeping the fill: tries one step at a\n"
               "time on K1, neighbor, second peak, RSM remove, left-right and median, and a quarter of\n"
-              "the way toward High Accuracy, measuring the whole depth frame. Keeps the step that\n"
+              "the way toward High Accuracy, measuring the live depth. Keeps the step that\n"
               "removes the most false depth per fill lost, while the good fill stays within Max fill\n"
               "loss of the loaded preset's. Stream depth, keep the camera and scene still, and turn\n"
-              "post-processing off.\n"
+              "post-processing off. Where the depth view shows an ROI (the Depth Quality Tool),\n"
+              "it measures only inside it.\n"
               "Takes about 20-40 seconds. The result is the slider's new 0; Undo puts the preset back.";
         static const char * const fill_loss_tooltip
             = "Max fill loss: how much of the loaded preset's good depth Remove false depth may give\n"
@@ -2597,6 +2598,16 @@ namespace rs2
             _auto_can_undo = false;
         }
 
+        // The ROI the depth sensor shows, if any (the Depth Quality Tool's): a run measures only inside it
+        auto const auto_region = [&]()
+        {
+            false_depth::region r;
+            for( auto && sub : subdevices )
+                if( sub->s->is< depth_sensor >() && sub->show_algo_roi )
+                    r = { sub->algo_roi.min_x, sub->algo_roi.min_y, sub->algo_roi.max_x, sub->algo_roi.max_y };
+            return r;
+        };
+
         // A run: one depth frame at a time, from the stream the Viewer shows for this camera. A camera
         // error (a failed write, a disconnect) stops it and puts the preset back.
         if( _auto_search )
@@ -2636,7 +2647,7 @@ namespace rs2
                 else
                 {
                     if( ! _auto_window )
-                        _auto_window.reset( new false_depth::window( w, h, auto_params ) );
+                        _auto_window.reset( new false_depth::window( w, h, auto_params, auto_region() ) );
                     _auto_window->add( static_cast< const uint16_t * >( depth.get_data() ) );
                     if( _auto_window->frames() >= auto_params.frames )
                     {
@@ -2670,14 +2681,15 @@ namespace rs2
                                 };
                                 std::string const changes = describe( result, search.high_accuracy_share() );
                                 bool const changed = ! changes.empty();
+                                std::string const where = auto_region().empty() ? "" : "In the ROI: ";
                                 std::string const status
                                     = changed ? std::string( rsutils::string::from()
-                                                             << "False depth " << percent( search.baseline().false_depth )
+                                                             << where << "False depth " << percent( search.baseline().false_depth )
                                                              << " -> " << percent( search.result_stats().false_depth )
                                                              << ", good fill " << percent( search.baseline().good ) << " -> "
                                                              << percent( search.result_stats().good ) << " (" << changes << ")." )
                                               : std::string( rsutils::string::from()
-                                                             << "No step removed false depth within the fill budget (false depth "
+                                                             << where << "No step removed false depth within the fill budget (false depth "
                                                              << percent( search.baseline().false_depth ) << "). Nothing changed." );
                                 finish( result, status );
                                 _auto_can_undo = changed;

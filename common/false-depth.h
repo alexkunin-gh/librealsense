@@ -12,8 +12,9 @@
 #include <cstring>
 #include <vector>
 
-// Remove false depth, keep fill: measure the whole depth frame, then tighten a few settings of the
-// loaded preset one step at a time while the good fill stays within a small budget.
+// Remove false depth, keep fill: measure the whole depth frame (or a region of it, such as the Depth
+// Quality Tool's ROI), then tighten a few settings of the loaded preset one step at a time while the
+// good fill stays within a small budget.
 //
 // What is measured, over a window of frames of a still scene:
 //   speck   a valid pixel in a small island of continuous depth (fewer than min_blob pixels), the
@@ -111,13 +112,30 @@ inline void mark_specks( const uint16_t * z, int w, int h, const params & p, std
     }
 }
 
-// The frames measured for one setting
+// The part of the frame to measure, in depth pixels, max exclusive (as the Depth Quality Tool's
+// ROI). Empty: the whole frame.
+struct region
+{
+    int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+    bool empty() const { return max_x <= min_x || max_y <= min_y; }
+};
+
+// The frames measured for one setting. Specks are found on the whole frame, so an island cut by the
+// region's edge is judged by its full size; only the pixels inside the region are counted.
 class window
 {
 public:
-    window( int w, int h, params p = {} )
+    window( int w, int h, params p = {}, region r = {} )
         : _w( w ), _h( h ), _p( p ), _valid( size_t( w ) * h, 0 ), _specks( size_t( w ) * h, 0 )
     {
+        if( r.empty() )
+            r = { 0, 0, w, h };
+        _r.min_x = std::max( 0, r.min_x );
+        _r.min_y = std::max( 0, r.min_y );
+        _r.max_x = std::min( w, r.max_x );
+        _r.max_y = std::min( h, r.max_y );
+        if( _r.empty() )
+            _r = { 0, 0, w, h };
     }
 
     void add( const uint16_t * z )
@@ -138,7 +156,9 @@ public:
     int frames() const { return _frames; }
     int width() const { return _w; }
     int height() const { return _h; }
+    const region & measured_region() const { return _r; }
 
+    // Fractions of the region
     stats result() const
     {
         stats r;
@@ -146,41 +166,46 @@ public:
             return r;
         size_t good = 0, bad = 0;
         float const steady = _p.good_valid_ratio * _frames;
-        for( size_t i = 0; i < _valid.size(); ++i )
-        {
-            if( _valid[i] == 0 )
-                continue;
-            if( _valid[i] >= steady && _specks[i] == 0 )
-                ++good;
-            else
-                ++bad;
-        }
-        float const n = float( _valid.size() );
+        for( int y = _r.min_y; y < _r.max_y; ++y )
+            for( int x = _r.min_x; x < _r.max_x; ++x )
+            {
+                size_t const i = size_t( y ) * _w + x;
+                if( _valid[i] == 0 )
+                    continue;
+                if( _valid[i] >= steady && _specks[i] == 0 )
+                    ++good;
+                else
+                    ++bad;
+            }
+        float const n = float( _r.max_x - _r.min_x ) * float( _r.max_y - _r.min_y );
         r.good = good / n;
         r.false_depth = bad / n;
         return r;
     }
 
-    // Whether the scene or camera moved between the first and the last frame
+    // Whether the scene or camera moved inside the region between the first and the last frame
     bool moved() const
     {
         if( _frames < 2 )
             return false;
         size_t both = 0, changed = 0;
-        for( size_t i = 0; i < _first.size(); ++i )
-        {
-            int const a = _first[i], b = _last[i];
-            if( a == 0 || b == 0 )
-                continue;
-            ++both;
-            changed += std::abs( a - b ) * 20 > std::max( a, b );  // over 5%
-        }
+        for( int y = _r.min_y; y < _r.max_y; ++y )
+            for( int x = _r.min_x; x < _r.max_x; ++x )
+            {
+                size_t const i = size_t( y ) * _w + x;
+                int const a = _first[i], b = _last[i];
+                if( a == 0 || b == 0 )
+                    continue;
+                ++both;
+                changed += std::abs( a - b ) * 20 > std::max( a, b );  // over 5%
+            }
         return both > 0 && changed > _p.moved_ratio * both;
     }
 
 private:
     int _w, _h;
     params _p;
+    region _r;
     int _frames = 0;
     std::vector< uint16_t > _valid, _specks;  // per pixel: frames valid, frames a speck
     std::vector< uint8_t > _speck;

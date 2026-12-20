@@ -164,6 +164,67 @@ TEST_CASE( "a pixel that is a speck in a single frame is false depth", "[false-d
     CHECK( s.good == Approx( ( W * H - 4 ) / px ) );
 }
 
+TEST_CASE( "with an ROI only the pixels inside it count", "[false-depth]" )
+{
+    // ROI: x 16..48, y 12..36 (32 x 24 = 768 pixels). Flicker outside it, a hole and a speck inside.
+    region r{ 16, 12, 48, 36 };
+    window win( W, H, params{}, r );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall();
+        if( i % 2 )
+            put( img, 0, 0, W, 4, 0 );  // flicker, above the ROI
+        put( img, 16, 12, 32, 2, 0 );   // a hole: the ROI's top 2 rows
+        put( img, 30, 20, 2, 2, 700 );  // a speck, inside
+        win.add( img.data() );
+    }
+    auto s = win.result();
+    float const n = 32.f * 24.f;
+    CHECK( s.false_depth == Approx( 4 / n ) );
+    CHECK( s.good == Approx( ( n - 64 - 4 ) / n ) );
+}
+
+TEST_CASE( "a speck is found on the whole frame, so an island cut by the ROI edge is not one", "[false-depth]" )
+{
+    // A 10 x 10 patch in front of the wall, only 2 x 2 of it inside the ROI: a surface, not a speck
+    region r{ 16, 12, 48, 36 };
+    window win( W, H, params{}, r );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall();
+        put( img, 8, 4, 10, 10, 700 );  // x 8..18, y 4..14: inside the ROI at x 16..18, y 12..14
+        win.add( img.data() );
+    }
+    CHECK( win.result().false_depth == 0.f );
+}
+
+TEST_CASE( "an ROI past the frame is clipped, and an empty one means the whole frame", "[false-depth]" )
+{
+    window clipped( W, H, params{}, region{ -10, -10, W + 10, H / 2 } );
+    window whole( W, H, params{}, region{} );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall();
+        put( img, 0, H / 2, W, H / 2, 0 );  // the bottom half is a hole
+        clipped.add( img.data() );
+        whole.add( img.data() );
+    }
+    CHECK( clipped.result().good == Approx( 1.f ) );
+    CHECK( whole.result().good == Approx( 0.5f ) );
+}
+
+TEST_CASE( "motion is judged inside the ROI", "[false-depth]" )
+{
+    // Everything outside the ROI moves; the ROI stays still
+    region r{ 16, 12, 48, 36 };
+    window win( W, H, params{}, r );
+    auto a = wall( 2000 ), b = wall( 2500 );
+    put( b, 16, 12, 32, 24, 2000 );
+    win.add( a.data() );
+    win.add( b.data() );
+    CHECK( ! win.moved() );
+}
+
 TEST_CASE( "a moved camera is detected", "[false-depth]" )
 {
     window win( W, H );
