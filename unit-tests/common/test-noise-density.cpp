@@ -233,6 +233,35 @@ TEST_CASE( "+1 moves only the six thresholds", "[noise-density]" )
     CHECK( r.hdad.lambdaAD == base.hdad.lambdaAD );
 }
 
+// The SDK's Edge preset: D455 Default with the texture check on and RSM bypassed
+depth_settings edge()
+{
+    auto s = d455_default();
+    s.controls.textureCountThreshold = 24;
+    s.controls.textureDifferenceThreshold = 126;
+    s.rsm.rsmBypass = 1;
+    return s;
+}
+
+TEST_CASE( "the texture check turns off in the first dense stage", "[noise-density]" )
+{
+    auto const base = edge();
+    auto const b = dense_stages( knobs( base ) );
+    CHECK( blend( base, b.primary_from / 2 ).controls.textureCountThreshold == 12 );  // 24 -> 0, halfway
+    CHECK( blend( base, b.primary_from ).controls.textureCountThreshold == 0 );
+    CHECK( blend( base, 1.f ).controls.textureCountThreshold == 0 );
+    // Only the count: with it at 0 the difference threshold does nothing
+    CHECK( blend( base, 1.f ).controls.textureDifferenceThreshold == 126 );
+    // Not on the left side's account: 0 leaves it
+    CHECK( blend( base, 0.f ).controls.textureCountThreshold == 24 );
+}
+
+TEST_CASE( "a preset with the texture check off is not changed by it", "[noise-density]" )
+{
+    for( int step = 0; step <= 100; step += 5 )
+        CHECK( blend( d455_default(), step / 100.f ).controls.textureCountThreshold == 0 );
+}
+
 TEST_CASE( "every threshold moves one way as the slider moves", "[noise-density]" )
 {
     auto prev = knobs( blend( d455_default(), -1.f ) );
