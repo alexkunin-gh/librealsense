@@ -217,21 +217,60 @@ TEST_CASE( "motion is judged inside the ROI", "[false-depth]" )
 {
     // Everything outside the ROI moves; the ROI stays still
     region r{ 16, 12, 48, 36 };
-    window win( W, H, params{}, r );
-    auto a = wall( 2000 ), b = wall( 2500 );
-    put( b, 16, 12, 32, 24, 2000 );
-    win.add( a.data() );
-    win.add( b.data() );
+    window win( W, H, params{}, r ), whole( W, H );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall( i < 7 ? 2000 : 2500 );
+        put( img, 16, 12, 32, 24, 2000 );
+        win.add( img.data() );
+        whole.add( img.data() );
+    }
     CHECK( ! win.moved() );
+    CHECK( whole.moved() );
 }
 
 TEST_CASE( "a moved camera is detected", "[false-depth]" )
 {
     window win( W, H );
-    auto a = wall( 2000 ), b = wall( 2500 );
-    win.add( a.data() );
-    win.add( b.data() );
+    for( int i = 0; i < 15; ++i )
+    {
+        auto img = wall( i < 7 ? 2000 : 2500 );
+        win.add( img.data() );
+    }
     CHECK( win.moved() );
+}
+
+TEST_CASE( "range noise on a still scene is not motion", "[false-depth]" )
+{
+    // A far wall: a fifth of the pixels swing 3% either way frame to frame, so the first and the
+    // last frame differ by 6% there; the averages over each half of the window do not
+    window win( W, H );
+    for( int f = 0; f < 15; ++f )
+    {
+        int const sign = f == 0 ? 1 : f == 14 ? -1 : ( f % 2 ? -1 : 1 );
+        auto img = wall( 3500 );
+        for( size_t i = 0; i < img.size(); i += 5 )
+            img[i] = uint16_t( 3500 + sign * 105 );
+        win.add( img.data() );
+    }
+    CHECK( ! win.moved() );
+}
+
+TEST_CASE( "a pixel with depth in only a few frames does not count toward motion", "[false-depth]" )
+{
+    // A quarter of the frame flickers between no depth and random depth: false depth, not motion
+    window win( W, H );
+    for( int f = 0; f < 15; ++f )
+    {
+        auto img = wall( 2000 );
+        put( img, 0, 0, W, H / 4, 0 );
+        if( f == 0 )
+            put( img, 0, 0, W, H / 4, 900 );
+        if( f == 14 )
+            put( img, 0, 0, W, H / 4, 3000 );
+        win.add( img.data() );
+    }
+    CHECK( ! win.moved() );
 }
 
 
@@ -247,34 +286,34 @@ TEST_CASE( "the first measurement is of the loaded preset", "[false-depth]" )
 
 TEST_CASE( "a setting that removes false depth without fill loss is kept", "[false-depth]" )
 {
-    // K1 removes false depth for free; nothing else helps
+    // second peak removes false depth for free; nothing else helps
     auto scene = []( const depth_settings & d ) {
         stats r;
-        r.false_depth = 0.10f - 0.0002f * ( float( d.spc.sloK1Penalty ) - 60.f );
+        r.false_depth = 0.10f - 0.0001f * ( float( d.controls.deepSeaSecondPeakThreshold ) - 325.f );
         r.good = 0.80f;
         return r;
     };
     auto s = run( d455_default(), scene );
-    CHECK( s.result().spc.sloK1Penalty == 400 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold >= 897 );  // four steps of 143 toward 900
     CHECK( s.result().controls.deepSeaNeighborThreshold == 7 );
-    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 325 );
+    CHECK( s.result().rsm.removeThresh == 63 );
     CHECK( s.result_stats().false_depth < s.baseline().false_depth );
 }
 
 TEST_CASE( "a setting that costs more than the fill budget (3%) is not used", "[false-depth]" )
 {
-    // neighbor removes the most false depth but eats fill; K1 removes less, for free
+    // neighbor removes the most false depth but eats fill; second peak removes less, for free
     auto scene = []( const depth_settings & d ) {
         stats r;
         float const nb = float( d.controls.deepSeaNeighborThreshold ) - 7.f;
-        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;
-        r.false_depth = 0.10f - 0.0001f * nb - 0.00005f * k1;
+        float const sp = float( d.controls.deepSeaSecondPeakThreshold ) - 325.f;
+        r.false_depth = 0.10f - 0.0001f * nb - 0.00003f * sp;
         r.good = 0.80f - 0.0002f * nb;
         return r;
     };
     auto s = run( d455_default(), scene );
     CHECK( s.result_stats().good >= 0.97f * 0.80f );
-    CHECK( s.result().spc.sloK1Penalty == 400 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold >= 897 );  // four steps of 143 toward 900
     CHECK( s.result().controls.deepSeaNeighborThreshold < 100 );
 }
 
@@ -289,7 +328,7 @@ TEST_CASE( "median is one of the settings, up to High Accuracy's 796", "[false-d
     };
     auto s = run( d455_default(), scene );
     CHECK( s.result().controls.deepSeaMedianThreshold == 796 );
-    CHECK( s.result().spc.sloK1Penalty == 60 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 325 );
 }
 
 TEST_CASE( "nothing changes when nothing helps", "[false-depth]" )
@@ -306,10 +345,26 @@ TEST_CASE( "nothing changes when nothing helps", "[false-depth]" )
     CHECK( s.rounds() == 0 );
 }
 
+TEST_CASE( "the search never moves K1 on its own", "[false-depth]" )
+{
+    // K1 smooths the depth that is kept, which the measurement cannot judge: even a scene where it
+    // alone would remove false depth leaves it at the loaded preset's
+    auto scene = []( const depth_settings & d ) {
+        stats r;
+        r.false_depth = 0.10f - 0.0002f * ( float( d.spc.sloK1Penalty ) - 60.f );
+        r.good = 0.80f;
+        return r;
+    };
+    auto start = d455_default();
+    auto s = run( start, scene );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 325 );
+    CHECK( std::memcmp( &s.result(), &start, sizeof( start ) ) == 0 );
+}
+
 TEST_CASE( "the search never loosens a setting", "[false-depth]" )
 {
     auto start = d455_default();
-    start.spc.sloK1Penalty = 500;               // past K1's end
+    start.controls.deepSeaMedianThreshold = 900;    // past median's end
     start.controls.deepSeaNeighborThreshold = 700;  // past neighbor's end
     auto scene = []( const depth_settings & d ) {
         stats r;
@@ -318,7 +373,7 @@ TEST_CASE( "the search never loosens a setting", "[false-depth]" )
         return r;
     };
     auto s = run( start, scene );
-    CHECK( s.result().spc.sloK1Penalty == 500 );
+    CHECK( s.result().controls.deepSeaMedianThreshold == 900 );
     CHECK( s.result().controls.deepSeaNeighborThreshold == 700 );
     CHECK( s.result().controls.deepSeaSecondPeakThreshold > 325 );
 }
@@ -329,7 +384,7 @@ TEST_CASE( "the search ends within its rounds", "[false-depth]" )
     auto scene = [&]( const depth_settings & d ) {
         ++measurements;
         stats r;  // every setting helps a little, for free
-        r.false_depth = 0.5f - 0.0001f * float( d.spc.sloK1Penalty + d.controls.deepSeaNeighborThreshold
+        r.false_depth = 0.5f - 0.0001f * float( d.controls.deepSeaMedianThreshold + d.controls.deepSeaNeighborThreshold
                                                + d.controls.deepSeaSecondPeakThreshold + d.rsm.removeThresh )
                       + 0.001f * float( d.controls.lrAgreeThreshold );
         r.good = 0.8f;
@@ -379,63 +434,63 @@ TEST_CASE( "the loaded preset is measured twice", "[false-depth]" )
 
 TEST_CASE( "a step that only looked good once is not kept", "[false-depth]" )
 {
-    // K1 145's first measurement is lucky; measured again, it removes nothing
-    int k1_measurements = 0;
+    // second peak 468's first measurement is lucky; measured again, it removes nothing
+    int sp_measurements = 0;
     auto scene = [&]( const depth_settings & d ) {
         stats r;
         r.good = 0.80f;
         r.false_depth = 0.10f;
-        if( d.spc.sloK1Penalty == 145 && ++k1_measurements == 1 )
+        if( d.controls.deepSeaSecondPeakThreshold == 468 && ++sp_measurements == 1 )
             r.false_depth = 0.097f;
         return r;
     };
     auto start = d455_default();
     auto s = run( start, scene );
-    CHECK( k1_measurements == 2 );
+    CHECK( sp_measurements == 2 );
     CHECK( std::memcmp( &s.result(), &start, sizeof( start ) ) == 0 );
 }
 
 TEST_CASE( "when the best step does not hold up, the next best is tried", "[false-depth]" )
 {
-    // K1 145 looks best once, then much worse; RSM remove 87 is steadily good
-    int k1_measurements = 0;
+    // second peak 468 looks best once, then much worse; RSM remove 87 is steadily good
+    int sp_measurements = 0;
     auto scene = [&]( const depth_settings & d ) {
         stats r;
         r.good = 0.80f;
         r.false_depth = 0.10f;
-        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
-            r.false_depth = ++k1_measurements == 1 ? 0.085f : 0.12f;  // together: worse than the preset
-        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 )
+        if( d.controls.deepSeaSecondPeakThreshold == 468 && d.rsm.removeThresh == 63 )
+            r.false_depth = ++sp_measurements == 1 ? 0.085f : 0.12f;  // together: worse than the preset
+        if( d.rsm.removeThresh == 87 && d.controls.deepSeaSecondPeakThreshold == 325 )
             r.false_depth = 0.09f;
         return r;
     };
     auto s = run( d455_default(), scene );
     CHECK( s.result().rsm.removeThresh == 87 );
-    CHECK( s.result().spc.sloK1Penalty == 60 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 325 );
     CHECK( s.result_stats().false_depth == Approx( 0.09f ) );
 }
 
 TEST_CASE( "a close runner-up is measured again too, and the better of the two is kept", "[false-depth]" )
 {
-    // K1 145 and RSM remove 87 look almost the same once; measured again, RSM remove is better
-    int k1_measurements = 0, rsm_measurements = 0;
+    // second peak 468 and RSM remove 87 look almost the same once; measured again, RSM remove is better
+    int sp_measurements = 0, rsm_measurements = 0;
     auto scene = [&]( const depth_settings & d ) {
         stats r;
         r.good = 0.80f;
         r.false_depth = 0.10f;
-        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
-            r.false_depth = ++k1_measurements == 1 ? 0.090f : 0.096f;
-        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 )
+        if( d.controls.deepSeaSecondPeakThreshold == 468 && d.rsm.removeThresh == 63 )
+            r.false_depth = ++sp_measurements == 1 ? 0.090f : 0.096f;
+        if( d.rsm.removeThresh == 87 && d.controls.deepSeaSecondPeakThreshold == 325 )
             r.false_depth = ++rsm_measurements == 1 ? 0.091f : 0.089f;
         return r;
     };
     params p = steps_only();
     p.max_rounds = 1;
     auto s = run( d455_default(), scene, p );
-    CHECK( k1_measurements >= 2 );
+    CHECK( sp_measurements >= 2 );
     CHECK( rsm_measurements >= 2 );
     CHECK( s.result().rsm.removeThresh == 87 );
-    CHECK( s.result().spc.sloK1Penalty == 60 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 325 );
 }
 
 TEST_CASE( "a runner-up that is far behind is not measured again", "[false-depth]" )
@@ -445,9 +500,9 @@ TEST_CASE( "a runner-up that is far behind is not measured again", "[false-depth
         stats r;
         r.good = 0.80f;
         r.false_depth = 0.10f;
-        if( d.spc.sloK1Penalty == 145 && d.rsm.removeThresh == 63 )
+        if( d.controls.deepSeaSecondPeakThreshold == 468 && d.rsm.removeThresh == 63 )
             r.false_depth = 0.080f;
-        if( d.rsm.removeThresh == 87 && d.spc.sloK1Penalty == 60 && ++rsm_measurements )
+        if( d.rsm.removeThresh == 87 && d.controls.deepSeaSecondPeakThreshold == 325 && ++rsm_measurements )
             r.false_depth = 0.097f;
         return r;
     };
@@ -455,26 +510,26 @@ TEST_CASE( "a runner-up that is far behind is not measured again", "[false-depth
     p.max_rounds = 1;
     auto s = run( d455_default(), scene, p );
     CHECK( rsm_measurements == 1 );
-    CHECK( s.result().spc.sloK1Penalty == 145 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 468 );
 }
 
 // ---- which step: false depth removed per fill lost
 
 TEST_CASE( "a step that removes less but costs far less fill is taken first", "[false-depth]" )
 {
-    // RSM remove removes more but costs 2% of the frame in fill; K1 removes less for nothing
+    // RSM remove removes more but costs 2% of the frame in fill; second peak removes less for nothing
     auto scene = []( const depth_settings & d ) {
         stats r;
-        float const k1 = float( d.spc.sloK1Penalty ) - 60.f;
+        float const sp = float( d.controls.deepSeaSecondPeakThreshold ) - 325.f;
         float const rsm = float( d.rsm.removeThresh ) - 63.f;
-        r.false_depth = 0.10f - 0.00005f * k1 - 0.0004f * rsm;
+        r.false_depth = 0.10f - 0.00003f * sp - 0.0004f * rsm;
         r.good = 0.80f - 0.0008f * rsm;
         return r;
     };
     params p = steps_only();
     p.max_rounds = 1;
     auto s = run( d455_default(), scene, p );
-    CHECK( s.result().spc.sloK1Penalty == 145 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold == 468 );
     CHECK( s.result().rsm.removeThresh == 63 );
 }
 
@@ -508,17 +563,17 @@ TEST_CASE( "moves toward High Accuracy are taken while they pay within the fill 
 
 TEST_CASE( "no move toward High Accuracy when it does not pay", "[false-depth]" )
 {
-    // Only K1 helps; every High Accuracy move costs fill (score thresholds, texture)
+    // Only second peak helps; every High Accuracy move costs fill (score thresholds, texture)
     auto scene = []( const depth_settings & d ) {
         stats r;
-        r.false_depth = 0.10f - 0.0002f * ( float( d.spc.sloK1Penalty ) - 60.f );
+        r.false_depth = 0.10f - 0.0001f * ( float( d.controls.deepSeaSecondPeakThreshold ) - 325.f );
         r.good = d.controls.scoreThreshA != 1 ? 0.70f : 0.80f;
         return r;
     };
     auto s = run( d455_default(), scene, params() );
     CHECK( s.high_accuracy_share() == 0.f );
     CHECK( s.result().controls.scoreThreshA == 1 );
-    CHECK( s.result().spc.sloK1Penalty == 400 );
+    CHECK( s.result().controls.deepSeaSecondPeakThreshold >= 897 );  // four steps of 143 toward 900
 }
 
 TEST_CASE( "from High Accuracy itself, no move is tried", "[false-depth]" )

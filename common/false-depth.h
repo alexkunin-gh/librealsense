@@ -40,13 +40,17 @@
 // the round is tried. A runner-up worth nearly as much is measured again too, and the better of the
 // two averages wins.
 //
-//   K1 (scanline P1)  smooths depth along scanlines (a usual first step against false depth)
 //   neighbor          the check on the match costs either side of the best match
 //   second peak       how far the best match must be from the next best (against shadow flicker)
 //   RSM remove        how many neighbouring pixels must agree: the one spatial check
 //   left-right        how far the left and right matches may disagree (5 in field-tuned presets)
 //   median            how far the best match must be below the median cost (against flicker on
 //                     low-texture surfaces); up to High Accuracy's 796
+//
+// All of these are filters: they only drop pixels, never change the depth of one that is kept, so
+// the measurement (steady depth against flicker) judges them fairly. K1 (scanline P1) is not tried
+// on its own: it is a cost penalty that smooths the depth that is kept, which a steadiness measure
+// cannot see; only the step toward High Accuracy moves it, and only as far as High Accuracy's.
 namespace rs2 {
 namespace false_depth {
 
@@ -127,6 +131,8 @@ class window
 public:
     window( int w, int h, params p = {}, region r = {} )
         : _w( w ), _h( h ), _p( p ), _valid( size_t( w ) * h, 0 ), _specks( size_t( w ) * h, 0 )
+        , _sum_early( size_t( w ) * h, 0 ), _sum_late( size_t( w ) * h, 0 ), _n_early( size_t( w ) * h, 0 )
+        , _n_late( size_t( w ) * h, 0 )
     {
         if( r.empty() )
             r = { 0, 0, w, h };
@@ -141,14 +147,21 @@ public:
     void add( const uint16_t * z )
     {
         size_t const n = _valid.size();
-        if( _frames == 0 )
-            _first.assign( z, z + n );
-        _last.assign( z, z + n );
         mark_specks( z, _w, _h, _p, _speck );
+        // The first half of the frames against the rest, for motion
+        bool const early = _frames < half();
+        auto & sum = early ? _sum_early : _sum_late;
+        auto & cnt = early ? _n_early : _n_late;
+        ( early ? _frames_early : _frames_late ) += 1;
         for( size_t i = 0; i < n; ++i )
         {
             _valid[i] += z[i] != 0;
             _specks[i] += _speck[i];
+            if( z[i] )
+            {
+                sum[i] += z[i];
+                ++cnt[i];
+            }
         }
         ++_frames;
     }
@@ -183,40 +196,51 @@ public:
         return r;
     }
 
-    // Whether the scene or camera moved inside the region between the first and the last frame
-    bool moved() const
+    // The share of the region's steady pixels whose average depth over the first half of the frames
+    // and over the rest differ by over 5%. Averages, not two single frames: at a few metres the
+    // depth of a still scene swings by 5% from frame to frame. Steady: depth in at least half the
+    // frames of each half, so flicker (false depth) does not count.
+    float motion_share() const
     {
-        if( _frames < 2 )
-            return false;
+        if( _frames_early == 0 || _frames_late == 0 )
+            return 0.f;
         size_t both = 0, changed = 0;
         for( int y = _r.min_y; y < _r.max_y; ++y )
             for( int x = _r.min_x; x < _r.max_x; ++x )
             {
                 size_t const i = size_t( y ) * _w + x;
-                int const a = _first[i], b = _last[i];
-                if( a == 0 || b == 0 )
+                if( _n_early[i] * 2 < _frames_early || _n_late[i] * 2 < _frames_late )
                     continue;
+                double const a = double( _sum_early[i] ) / _n_early[i], b = double( _sum_late[i] ) / _n_late[i];
                 ++both;
                 changed += std::abs( a - b ) * 20 > std::max( a, b );  // over 5%
             }
-        return both > 0 && changed > _p.moved_ratio * both;
+        return both ? float( changed ) / both : 0.f;
     }
 
+    // Whether the scene or camera moved inside the region during the frames
+    bool moved() const { return motion_share() > _p.moved_ratio; }
+
 private:
+    int half() const { return std::max( 1, _p.frames / 2 ); }
+
     int _w, _h;
     params _p;
     region _r;
     int _frames = 0;
     std::vector< uint16_t > _valid, _specks;  // per pixel: frames valid, frames a speck
     std::vector< uint8_t > _speck;
-    std::vector< uint16_t > _first, _last;
+    // Per pixel, for motion: the depth summed over the first half of the frames and over the rest,
+    // and in how many frames it had depth
+    std::vector< uint32_t > _sum_early, _sum_late;
+    std::vector< uint16_t > _n_early, _n_late;
+    int _frames_early = 0, _frames_late = 0;
 };
 
 
 // The settings the search tightens
 enum tuned : size_t
 {
-    TUNED_K1,
     TUNED_NEIGHBOR,
     TUNED_SECOND_PEAK,
     TUNED_RSM_REMOVE,
@@ -227,14 +251,14 @@ enum tuned : size_t
 
 inline const char * tuned_name( size_t i )
 {
-    static const char * names[TUNED_COUNT] = { "K1", "neighbor", "second peak", "RSM remove", "left-right", "median" };
+    static const char * names[TUNED_COUNT] = { "neighbor", "second peak", "RSM remove", "left-right", "median" };
     return i < TUNED_COUNT ? names[i] : "?";
 }
 
 // The strict end of each setting, and whether higher is stricter
 inline uint32_t tuned_end( size_t i )
 {
-    static const uint32_t ends[TUNED_COUNT] = { 400, 600, 900, 160, 5, 796 };
+    static const uint32_t ends[TUNED_COUNT] = { 600, 900, 160, 5, 796 };
     return ends[i];
 }
 
@@ -247,7 +271,6 @@ inline uint32_t & tuned_value( noise_density::depth_settings & d, size_t i )
 {
     switch( i )
     {
-    case TUNED_K1: return d.spc.sloK1Penalty;
     case TUNED_NEIGHBOR: return d.controls.deepSeaNeighborThreshold;
     case TUNED_SECOND_PEAK: return d.controls.deepSeaSecondPeakThreshold;
     case TUNED_RSM_REMOVE: return d.rsm.removeThresh;

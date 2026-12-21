@@ -135,13 +135,12 @@ TEST_CASE( "halfway to High Accuracy moves every setting halfway", "[noise-densi
 
 namespace {
 
-// High Accuracy with the strict stage's three settings at `neighbor`, `lr` and `k1`
-depth_settings high_accuracy_with( uint32_t neighbor, uint32_t lr, uint32_t k1 )
+// High Accuracy with the strict stage's two settings at `neighbor` and `lr`
+depth_settings high_accuracy_with( uint32_t neighbor, uint32_t lr )
 {
     depth_settings s = high_accuracy();
     s.controls.deepSeaNeighborThreshold = neighbor;
     s.controls.lrAgreeThreshold = lr;
-    s.spc.sloK1Penalty = k1;
     return s;
 }
 
@@ -149,27 +148,31 @@ depth_settings high_accuracy_with( uint32_t neighbor, uint32_t lr, uint32_t k1 )
 
 TEST_CASE( "-1.5 from D455 Default is High Accuracy with the strict end", "[noise-density]" )
 {
-    CHECK( identical( blend( d455_default(), -1.5f ), high_accuracy_with( 600, 5, 400 ) ) );
+    CHECK( identical( blend( d455_default(), -1.5f ), high_accuracy_with( 600, 5 ) ) );
 }
 
-TEST_CASE( "the strict stage tightens left-right, then neighbor, then K1", "[noise-density]" )
+TEST_CASE( "the strict stage tightens left-right, then neighbor", "[noise-density]" )
 {
     // -1 to -1.1: left-right 10 -> 5
-    CHECK( identical( blend( d455_default(), -1.04f ), high_accuracy_with( 108, 8, 155 ) ) );
-    CHECK( identical( blend( d455_default(), -1.1f ), high_accuracy_with( 108, 5, 155 ) ) );
-    // -1.1 to -1.35: neighbor 108 -> 600
-    CHECK( identical( blend( d455_default(), -1.25f ), high_accuracy_with( 403, 5, 155 ) ) );  // 108 + 0.6 * 492
-    CHECK( identical( blend( d455_default(), -1.35f ), high_accuracy_with( 600, 5, 155 ) ) );
-    // -1.35 to -1.5: K1 155 -> 400
-    CHECK( identical( blend( d455_default(), -1.4f ), high_accuracy_with( 600, 5, 237 ) ) );  // 155 + 245 / 3
+    CHECK( identical( blend( d455_default(), -1.04f ), high_accuracy_with( 108, 8 ) ) );
+    CHECK( identical( blend( d455_default(), -1.1f ), high_accuracy_with( 108, 5 ) ) );
+    // -1.1 to -1.5: neighbor 108 -> 600
+    CHECK( identical( blend( d455_default(), -1.3f ), high_accuracy_with( 354, 5 ) ) );  // 108 + 0.5 * 492
+}
+
+TEST_CASE( "the strict stage leaves K1 at High Accuracy's", "[noise-density]" )
+{
+    // K1 is a cost penalty, not a filter: past High Accuracy it would smooth the depth that is kept
+    for( float p : { -1.f, -1.1f, -1.3f, -1.5f } )
+        CHECK( blend( d455_default(), p ).spc.sloK1Penalty == high_accuracy().spc.sloK1Penalty );
 }
 
 TEST_CASE( "the strict stage reaches the field-tuned presets", "[noise-density]" )
 {
     // A field-tuned preset: High Accuracy with left-right 5
-    CHECK( knobs( blend( d455_default(), -1.1f ) ) == knobs( high_accuracy_with( 108, 5, 155 ) ) );
-    // Its high-neighbor variant: neighbor 597 too, within a step of the slider (about 20)
-    auto r = blend( d455_default(), -1.348f );
+    CHECK( knobs( blend( d455_default(), -1.1f ) ) == knobs( high_accuracy_with( 108, 5 ) ) );
+    // Its high-neighbor variant: neighbor 597 too, within a step of the slider (about 12)
+    auto r = blend( d455_default(), -1.498f );
     CHECK( r.controls.lrAgreeThreshold == 5 );
     CHECK( std::abs( int( r.controls.deepSeaNeighborThreshold ) - 597 ) <= 2 );
     CHECK( r.spc.sloK1Penalty == 155 );
@@ -203,11 +206,11 @@ TEST_CASE( "moving left never loosens a stricter preset", "[noise-density]" )
     CHECK( blend( base, -1.f ).controls.deepSeaMedianThreshold == 796 );
     CHECK( blend( base, -1.f ).controls.scoreThreshB == 2893 );
 
-    // The strict stage starts from there: neighbor 597 -> 600, K1 361 -> 400, left-right already 5
+    // The strict stage starts from there: neighbor 597 -> 600, left-right already 5, K1 kept
     auto s = blend( base, -1.5f );
     CHECK( s.controls.deepSeaNeighborThreshold == 600 );
     CHECK( s.controls.lrAgreeThreshold == 5 );
-    CHECK( s.spc.sloK1Penalty == 400 );
+    CHECK( s.spc.sloK1Penalty == 361 );
     CHECK( s.controls.deepSeaSecondPeakThreshold == 800 );
 }
 
