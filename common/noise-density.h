@@ -17,9 +17,10 @@
 //          thresholds or K1 (scanline P1): one the base already has stricter keeps its value, so
 //          from Default -1 is exactly High Accuracy, and from a stricter preset it is at least as strict.
 //   -1.5   stricter than High Accuracy, for false depth that High Accuracy leaves (presets tuned in
-//          the field). From -1 on only three settings move on, one at a time, to strict_end():
-//          left-right to -1.1 (one field-tuned preset), neighbor to -1.35 (its high-neighbor variant),
-//          then K1 (scanline P1) to -1.5.
+//          the field). From -1 on only two filters move on, one at a time, to strict_end():
+//          left-right to -1.1 (one field-tuned preset), then neighbor to -1.5 (its high-neighbor
+//          variant). K1 (scanline P1) stops at High Accuracy's: it is a cost penalty, not a filter,
+//          and raising it further smooths the depth that is kept (slants, thin objects, edges).
 //   +1     the dense end. Only the six thresholds below move, in three stages, and the texture
 //          check, which turns off in the first: up to +0.4 neighbor, RSM remove and texture count
 //          (floor_6, from High Accuracy, is near +0.36); from +0.4 to +0.8 the
@@ -71,19 +72,17 @@ inline bool dense_is_higher( size_t i )
 // The slider's left end: -1 is High Accuracy, -1 to -1.5 the strict stage
 constexpr float strictest = -1.5f;
 
-// Where the strict stage takes its three settings, past High Accuracy. From presets tuned in the field:
-// neighbor 286 and 597, left-right 5, K1 361 and 398. Higher is stricter for neighbor and K1,
-// lower for left-right.
+// Where the strict stage takes its two settings, past High Accuracy. From presets tuned in the field:
+// neighbor 286 and 597, left-right 5. Higher is stricter for neighbor, lower for left-right.
 struct strict_values
 {
     uint32_t neighbor;
     uint32_t lr_agree;
-    uint32_t k1_penalty;  // STSloPenaltyControl::sloK1Penalty (scanline P1)
 };
 
 inline const strict_values & strict_end()
 {
-    static const strict_values v = { 600, 5, 400 };
+    static const strict_values v = { 600, 5 };
     return v;
 }
 
@@ -367,14 +366,13 @@ inline depth_settings blend( const depth_settings & base, float position )
         keep_stricter( r, base );
         if( position < -1.f )
         {
-            // One at a time: left-right to -1.1, neighbor to -1.35, K1 to -1.5
+            // One at a time: left-right to -1.1, then neighbor to -1.5
             float const s = -1.f - position;  // 0 to 0.5
             auto const & e = strict_end();
             auto & c = r.controls;
             c.lrAgreeThreshold = tighten( c.lrAgreeThreshold, e.lr_agree, stage_fraction( s, 0.f, 0.1f ), false );
             c.deepSeaNeighborThreshold
-                = tighten( c.deepSeaNeighborThreshold, e.neighbor, stage_fraction( s, 0.1f, 0.35f ), true );
-            r.spc.sloK1Penalty = tighten( r.spc.sloK1Penalty, e.k1_penalty, stage_fraction( s, 0.35f, 0.5f ), true );
+                = tighten( c.deepSeaNeighborThreshold, e.neighbor, stage_fraction( s, 0.1f, 0.5f ), true );
         }
         return r;
     }

@@ -2421,9 +2421,9 @@ namespace rs2
         static const char * const label = "Accuracy / Density";
         static const char * const tooltip
             = "Refines the loaded preset. 0 is the loaded preset, -100 is High Accuracy.\n"
-              "Past -100, stricter than High Accuracy, one setting at a time: left-right to -110,\n"
-              "neighbor to -135, then K1 (scanline P1) to -150. Moving left never loosens a\n"
-              "threshold the loaded preset already has stricter.\n"
+              "Past -100, stricter than High Accuracy, one filter at a time: left-right to -110,\n"
+              "then neighbor to -150. Moving left never loosens a threshold the loaded preset\n"
+              "already has stricter.\n"
               "Right of 0, in order: neighbor and RSM remove (and the texture check, if the preset has\n"
               "it on, as Edge does), then the primary match checks (second peak, left-right,\n"
               "Robbins-Monro), then median, for the most depth. Each stage is as\n"
@@ -2542,7 +2542,7 @@ namespace rs2
         // ---- Remove false depth: tighten a few settings, measured on the live depth (false-depth.h)
         static const char * const auto_tooltip
             = "Removes false depth (specks and flicker) while keeping the fill: tries one step at a\n"
-              "time on K1, neighbor, second peak, RSM remove, left-right and median, and a quarter of\n"
+              "time on neighbor, second peak, RSM remove, left-right and median, and a quarter of\n"
               "the way toward High Accuracy, measuring the live depth. Keeps the step that\n"
               "removes the most false depth per fill lost, while the good fill stays within Max fill\n"
               "loss of the loaded preset's. Stream depth, keep the camera and scene still, and turn\n"
